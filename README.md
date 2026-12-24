@@ -1,6 +1,6 @@
 # FastClip
 
-**[Download the installer](https://github.com/infinite667/fastclip/releases/latest)**
+**[Download FastClip 0.3.0 for Windows](https://github.com/infinite667/fastclip/raw/main/download/FastClip-Setup.exe)**
 
 A free, lightweight clip recorder for Windows 10 and 11, written in Rust. It holds the last moments of your screen and sound, and keeps them when you press a key or when something happens in your game.
 
