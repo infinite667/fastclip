@@ -6,7 +6,7 @@
 use super::games;
 use super::recorder::Shared;
 use super::util::{self, h, log, now};
-use fastclip::highlights::{ini_set, Cs2Feed, DotaFeed, Game, LeagueFeed, RocketFeed, Splitter, GAMES};
+use fastclip::highlights::{cs2_scene, dota_scene, ini_set, league_scene, Cs2Feed, DotaFeed, Game, LeagueFeed, RocketFeed, Splitter, GAMES};
 use fastclip::json::Json;
 use fastclip::ring::SEC;
 use std::io::{Read, Write};
@@ -96,7 +96,7 @@ fn cfg_folder(game: Game) -> Option<PathBuf> {
 fn connect_valve(game: Game) -> std::result::Result<(), String> {
     let dir = cfg_folder(game).ok_or(format!("Couldn't find {} on this PC.", game.name()))?;
     let data = match game {
-        Game::Dota => &["provider", "map", "player"][..],
+        Game::Dota => &["provider", "map", "player", "hero"][..],
         _ => &["provider", "map", "round", "player_id", "player_state", "player_match_stats"],
     };
     let data: String = data.iter().map(|d| format!("    \"{d}\" \"1\"\n")).collect();
@@ -158,9 +158,11 @@ fn valve(shared: &Arc<Shared>) {
             }
             if j.num("provider.appid") == Some(570.0) {
                 shared.note_once("Dota 2 is connected");
+                shared.scene(Game::Dota, dota_scene(&j));
                 shared.happened(Game::Dota, &dota.read(&j), None, now());
             } else {
                 shared.note_once("Counter-Strike 2 is connected");
+                shared.scene(Game::Cs2, cs2_scene(&j));
                 let seen = cs2.read(&j);
                 shared.happened(Game::Cs2, &seen, cs2.live, now());
             }
@@ -237,11 +239,16 @@ impl Drop for Http {
 fn league(shared: &Arc<Shared>) {
     let mut http = None;
     let mut feed = LeagueFeed::default();
+    let mut last = f64::MAX; // the match's clock when it was last read
     loop {
         std::thread::sleep(Duration::from_secs(1));
         let playing = || unsafe { FindWindowW(None, w!("League of Legends (TM) Client")).is_ok() };
         if !shared.config().rule(Game::League).on || !playing() {
-            http = None;
+            if http.take().is_some() {
+                // Its window is all there is to go by.
+                shared.scene(Game::League, None);
+                last = f64::MAX;
+            }
             continue;
         }
         if http.is_none() {
@@ -253,10 +260,19 @@ fn league(shared: &Arc<Shared>) {
             continue;
         }
         let t = now();
-        let clock = net.get("gamestats").and_then(|t| Json::parse(&t)).and_then(|j| j.num("gameTime"));
+        let stats = net.get("gamestats").and_then(|t| Json::parse(&t));
+        let clock = stats.as_ref().and_then(|j| j.num("gameTime"));
         let me = net.get("activeplayername").and_then(|t| Json::parse(&t));
         let (Some(clock), Some(Json::Str(me))) = (clock, me) else { continue };
         shared.note_once("League of Legends is connected");
+        // Once a match is enough: champions don't change, and the list is long.
+        if clock < last {
+            let players = net.get("playerlist").and_then(|t| Json::parse(&t)).unwrap_or(Json::Null);
+            let mode = stats.as_ref().and_then(|j| j.str("gameMode")).unwrap_or("");
+            let scene = league_scene(mode, &players, &me);
+            last = if scene.who.is_empty() { f64::MAX } else { clock };
+            shared.scene(Game::League, Some(scene));
+        }
         let seen = feed.read(&events, &me, clock);
         shared.happened(Game::League, &seen, None, t);
     }
@@ -345,6 +361,8 @@ fn rocket_league(shared: &Arc<Shared>) {
                 if news {
                     let _ = std::fs::write(&known, feed.always.join("\n"));
                 }
+                let on = !matches!(j.str("Event"), Some("MatchDestroyed"));
+                shared.scene(Game::RocketLeague, on.then(|| feed.scene()).filter(|s| !s.mode.is_empty()));
                 if !seen.is_empty() {
                     shared.happened(Game::RocketLeague, &seen, None, now());
                 }

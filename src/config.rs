@@ -5,6 +5,54 @@ use std::path::{Path, PathBuf};
 pub const MIN_SECONDS: u32 = 5;
 pub const MAX_SECONDS: u32 = 4 * 3600;
 
+/// How good the picture is. The encoder aims for even quality rather than an even size, so a quiet
+/// scene takes far less than the ceiling.
+pub const QUALITIES: [Quality; 4] = [
+    Quality { key: "small", name: "Small", qp: 29, mbps: 8 },
+    Quality { key: "balanced", name: "Balanced", qp: 25, mbps: 16 },
+    Quality { key: "high", name: "High", qp: 22, mbps: 28 },
+    Quality { key: "max", name: "Max", qp: 19, mbps: 50 },
+];
+
+#[derive(Debug, PartialEq)]
+pub struct Quality {
+    pub key: &'static str,
+    pub name: &'static str,
+    /// The encoder's quantiser: lower is finer.
+    pub qp: u32,
+    /// The ceiling at 1080p and 60 frames a second.
+    mbps: u32,
+}
+
+/// What someone chose for one particular game.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    pub name: String,
+    /// The program, for a game that was added by hand.
+    pub exe: String,
+    /// Its own length for the clip button; 0 follows the general one.
+    pub seconds: u32,
+    /// Whether to record whole matches of it.
+    pub matches: bool,
+}
+
+impl Choice {
+    pub fn new(name: &str) -> Choice {
+        Choice { name: name.into(), exe: String::new(), seconds: 0, matches: true }
+    }
+    fn text(&self) -> String {
+        // The name goes last because it can hold anything.
+        format!("{}|{}|{}|{}", self.seconds, self.matches, self.exe, self.name)
+    }
+    fn parse(s: &str) -> Option<Choice> {
+        let mut v = s.splitn(4, '|');
+        let seconds = v.next()?.parse::<u32>().ok()?;
+        let seconds = if seconds == 0 { 0 } else { seconds.clamp(MIN_SECONDS, MAX_SECONDS) };
+        let (matches, exe, name) = (v.next()? == "true", v.next()?.to_string(), v.next()?.trim().to_string());
+        (!name.is_empty()).then_some(Choice { name, exe, seconds, matches })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     /// Replay length, in seconds.
@@ -16,7 +64,10 @@ pub struct Config {
     /// Output height; 0 keeps the display's own.
     pub height: u32,
     pub fps: u32,
-    pub mbps: u32,
+    /// An index into `QUALITIES`.
+    pub quality: usize,
+    /// Puts FastClip's mark in the bottom left corner.
+    pub watermark: bool,
     /// 0 is the primary display, then the others in order.
     pub display: u32,
     pub mic: bool,
@@ -28,6 +79,8 @@ pub struct Config {
     pub folder: PathBuf,
     /// Automatic highlights, in the order of `GAMES`.
     pub rules: [Rule; GAMES.len()],
+    /// Games with settings of their own, and those added by hand.
+    pub games: Vec<Choice>,
 }
 
 impl Config {
@@ -40,7 +93,8 @@ impl Config {
             hk_record: "Alt+F6".into(),
             height: 1080,
             fps: 60,
-            mbps: 16,
+            quality: 1,
+            watermark: true,
             display: 0,
             mic: false,
             chime: true,
@@ -49,6 +103,7 @@ impl Config {
             matches: 3,
             folder,
             rules: GAMES.map(Rule::new),
+            games: Vec::new(),
         }
     }
 
@@ -67,7 +122,9 @@ impl Config {
                 "hk_record" => c.hk_record = v.into(),
                 "height" => c.height = num(c.height, 0, 4320),
                 "fps" => c.fps = num(c.fps, 15, 240),
-                "mbps" => c.mbps = num(c.mbps, 1, 200),
+                "quality" => c.quality = QUALITIES.iter().position(|q| q.key == v).unwrap_or(c.quality),
+                "watermark" => c.watermark = yes,
+                "game" => c.games.extend(Choice::parse(v)),
                 "display" => c.display = num(c.display, 0, 32),
                 "mic" => c.mic = yes,
                 "chime" => c.chime = yes,
@@ -87,12 +144,15 @@ impl Config {
 
     pub fn text(&self) -> String {
         let mut s = format!(
-            "seconds={}\nquick_seconds={}\nhk_clip={}\nhk_quick={}\nhk_record={}\nheight={}\nfps={}\nmbps={}\ndisplay={}\nmic={}\nchime={}\ngames_only={}\nin_memory={}\nmatches={}\nfolder={}\n",
+            "seconds={}\nquick_seconds={}\nhk_clip={}\nhk_quick={}\nhk_record={}\nheight={}\nfps={}\nquality={}\nwatermark={}\ndisplay={}\nmic={}\nchime={}\ngames_only={}\nin_memory={}\nmatches={}\nfolder={}\n",
             self.seconds, self.quick_seconds, self.hk_clip, self.hk_quick, self.hk_record, self.height, self.fps,
-            self.mbps, self.display, self.mic, self.chime, self.games_only, self.in_memory, self.matches, self.folder.display()
+            QUALITIES[self.quality].key, self.watermark, self.display, self.mic, self.chime, self.games_only, self.in_memory, self.matches, self.folder.display()
         );
         for (g, r) in GAMES.iter().zip(&self.rules) {
             s += &format!("{}={}\n", g.key(), r.text());
+        }
+        for g in &self.games {
+            s += &format!("game={}\n", g.text());
         }
         s
     }
@@ -112,11 +172,45 @@ impl Config {
         &self.rules[GAMES.iter().position(|x| *x == g).unwrap_or(0)]
     }
 
+    pub fn choice(&self, name: &str) -> Choice {
+        self.games.iter().find(|g| g.name == name).cloned().unwrap_or_else(|| Choice::new(name))
+    }
+
+    /// Stores a choice, or drops it when there is nothing left to remember.
+    pub fn choose(&mut self, c: Choice) {
+        self.games.retain(|g| g.name != c.name);
+        if c != Choice::new(&c.name) {
+            self.games.push(c);
+        }
+    }
+
+    /// How far back the clip button goes in a game.
+    pub fn seconds_for(&self, game: &str) -> u32 {
+        match self.choice(game).seconds {
+            0 => self.seconds,
+            s => s,
+        }
+    }
+
+    /// The most that a picture of this size may take, in bits a second.
+    pub fn ceiling(&self, w: u32, h: u32) -> u32 {
+        let k = (w as f64 * h as f64 * self.fps as f64) / (1920.0 * 1080.0 * 60.0);
+        // Larger pictures are smoother up close, so they need less for each pixel.
+        ((QUALITIES[self.quality].mbps as f64 * k.powf(0.75)).max(1.5) * 1e6) as u32
+    }
+
+    /// The same, for a picture as these settings would make it on a 16:9 screen.
+    pub fn usual_ceiling(&self) -> u32 {
+        let h = if self.height == 0 { 1080 } else { self.height };
+        self.ceiling(h * 16 / 9, h)
+    }
+
     /// The buffer has to cover the longer of the two clip lengths, and the run-up to a highlight,
     /// with a little to spare because games report events late.
     pub fn hold_seconds(&self) -> u32 {
         let lead = self.rules.iter().filter(|r| r.on).map(|r| r.before + 5).max().unwrap_or(0);
-        self.seconds.max(self.quick_seconds).max(lead)
+        let own = self.games.iter().map(|g| g.seconds).max().unwrap_or(0);
+        self.seconds.max(self.quick_seconds).max(lead).max(own)
     }
 }
 

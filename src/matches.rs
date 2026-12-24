@@ -8,15 +8,9 @@ pub const ALL: u32 = 1000;
 /// Whether FastClip made this file and nobody has renamed it since, as in
 /// "VALORANT 2026-12-24 15-00-00 Full match (2).mp4".
 fn ours(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
-    let Some(name) = name.strip_suffix(".mp4") else { return false };
-    let name = match name.rsplit_once(" (") {
-        Some((n, count)) if count.strip_suffix(')').is_some_and(|c| c.parse::<u32>().is_ok()) => n,
-        _ => name,
-    };
-    let game = path.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()).unwrap_or("");
-    let stamp = name.strip_suffix(LABEL).and_then(|n| n.strip_prefix(game)).map(str::trim).unwrap_or("");
-    stamp.len() == 19 && stamp.chars().enumerate().all(|(i, c)| if [4, 7, 13, 16].contains(&i) { c == '-' } else if i == 10 { c == ' ' } else { c.is_ascii_digit() })
+    let n = crate::names::of(path);
+    let count = |s: &str| s.strip_prefix(" (").and_then(|s| s.strip_suffix(')')).is_some_and(|c| c.parse::<u32>().is_ok());
+    path.extension().is_some_and(|e| e == "mp4") && !n.stamp.is_empty() && n.what.strip_prefix(LABEL).is_some_and(|r| r.is_empty() || count(r))
 }
 
 /// The matches beyond the newest `keep`, over all games.

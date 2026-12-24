@@ -9,8 +9,9 @@ use super::player::{Player, PLAYER_EVENT};
 use super::recorder::{self, State, Status};
 use super::util;
 use fastclip::config::{self, clock, Config};
+use fastclip::config::Choice;
 use fastclip::highlights::{Game, Rule, GAMES};
-use fastclip::{matches, mp4};
+use fastclip::{matches, mp4, names};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -29,15 +30,21 @@ use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod clips;
+mod editor;
+mod settings;
+
 const NEWS: u32 = WM_APP + 30;
-const TOP: f32 = 64.0;
-const SIDE: f32 = 208.0;
+/// The bar above the editor.
+const TOP: f32 = 56.0;
+const SIDE: f32 = 236.0;
 const PANEL: f32 = 288.0;
 
 #[derive(Clone)]
 struct Clip {
     path: PathBuf,
     name: String,
+    named: names::Named,
     game: String,
     size: u64,
     secs: f64,
@@ -50,6 +57,7 @@ enum News {
     Library(Vec<Clip>),
     Thumb(PathBuf, Option<Picture>),
     Film(PathBuf, usize, Picture),
+    Keys(PathBuf, Vec<f64>),
     Job(std::result::Result<String, String>),
 }
 
@@ -57,8 +65,29 @@ enum News {
 enum View {
     Clips,
     Edit,
-    Highlights,
     Settings,
+}
+
+/// The pages of the settings.
+#[derive(Clone, PartialEq, Debug)]
+enum Page {
+    Button,
+    Matches,
+    Video,
+    Sound,
+    Game(String),
+    Add,
+    General,
+}
+
+/// Which clips the library shows.
+#[derive(Clone, PartialEq, Debug)]
+enum Show {
+    All,
+    Highlights,
+    Button,
+    Matches,
+    Game(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -71,29 +100,35 @@ enum Key {
 #[derive(Clone, PartialEq, Debug)]
 enum Do {
     Go(View),
+    Page(Page),
     SaveNow,
     Record,
     Pause,
-    Game(Option<String>),
+    List(Show),
     OpenFolder,
     OpenClip(PathBuf),
     Play,
     Mute,
     Seek,
-    DragIn,
-    DragOut,
+    DragIn(usize),
+    DragOut(usize),
+    /// Splits the part under the playhead, or adds one where there is none.
+    Split,
+    RemovePart,
     ResetTrim,
     Rename,
     Size(u64),
     Copy,
-    SaveTrim,
+    /// Saves the parts: as one clip, or each on its own.
+    SaveParts(bool),
     Show,
     Delete,
     Length(u32),
     QuickLength(u32),
     Height(u32),
     Fps(u32),
-    Mbps(u32),
+    Quality(usize),
+    Watermark,
     Display(u32),
     Mic,
     Chime,
@@ -104,6 +139,10 @@ enum Do {
     Folder,
     /// New highlight rule for a game.
     Rule(usize, Rule),
+    Choose(Choice),
+    AddGame(String, String),
+    PickGame,
+    Forget(String),
     Listen(Key),
     ScrollBar,
 }
@@ -111,9 +150,15 @@ enum Do {
 struct Edit {
     clip: Clip,
     player: Option<Player>,
-    start: f64,
-    end: f64,
+    /// The parts to keep, in order: from and to, in seconds.
+    parts: Vec<(f64, f64)>,
+    /// The part that was touched last.
+    part: usize,
+    /// Where a joined part can begin.
+    keys: Vec<f64>,
     at: f64,
+    /// Where playback is on its way to, between two parts.
+    jump: Option<(f64, std::time::Instant)>,
     film: Vec<Option<ID2D1Bitmap>>,
     limit: u64,
     rename: Option<String>,
@@ -127,6 +172,7 @@ struct Ui {
     d: Option<Draw>,
     scale: f32,
     view: View,
+    page: Page,
     cfg: Config,
     status: Status,
     engine: String,
@@ -134,16 +180,18 @@ struct Ui {
     displays: usize,
     clips: Vec<Clip>,
     loaded: bool,
-    game: Option<String>,
+    show: Show,
     scroll: f32,
     content: f32,
+    /// The area that scrolls.
+    port: R,
     edit: Option<Edit>,
     job: Option<Arc<AtomicU32>>,
     note: Option<(String, bool)>,
     /// The game that couldn't be set up, which the note is about.
     failed: Option<Game>,
-    /// Installed games without automatic highlights, once looked up.
-    found: Option<Vec<String>>,
+    /// Installed games, and programs running now, once looked up.
+    found: Option<(Vec<String>, Vec<(String, String)>)>,
     listening: Option<Key>,
     hits: Vec<(R, Do)>,
     mouse: (f32, f32),
@@ -202,7 +250,7 @@ pub fn run() {
             ..Default::default()
         };
         RegisterClassW(&sc);
-        let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), util::UI_CLASS, w!("FastClip"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1180, 760, None, None, Some(inst), None) else {
+        let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), util::UI_CLASS, w!("FastClip"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1240, 800, None, None, Some(inst), None) else {
             return;
         };
         let Ok(screen) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("FastClipScreen"), None, WS_CHILD, 0, 0, 10, 10, Some(hwnd), None, Some(inst), None) else { return };
@@ -229,6 +277,7 @@ pub fn run() {
             d: None,
             scale,
             view: View::Clips,
+            page: Page::Button,
             cfg: util::load_config(),
             status: Status::ask(),
             engine: String::new(),
@@ -236,9 +285,10 @@ pub fn run() {
             displays: util::displays().len(),
             clips: Vec::new(),
             loaded: false,
-            game: None,
+            show: Show::All,
             scroll: 0.0,
             content: 0.0,
+            port: R::default(),
             edit: None,
             job: None,
             note: None,
@@ -258,7 +308,7 @@ pub fn run() {
         with(|u| u.scan());
         std::thread::spawn(tidy_shares);
         let s = |v: f32| (v * scale) as i32;
-        let _ = SetWindowPos(hwnd, None, 0, 0, s(1180.0), s(760.0), SWP_NOMOVE | SWP_NOZORDER);
+        let _ = SetWindowPos(hwnd, None, 0, 0, s(1240.0), s(800.0), SWP_NOMOVE | SWP_NOZORDER);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         SetTimer(Some(hwnd), 1, 500, None);
@@ -302,8 +352,10 @@ fn read_clip(p: &Path, game: &str) -> Option<Clip> {
     }
     let m = p.metadata().ok()?;
     let sort = m.modified().ok()?;
+    let name: String = p.file_stem()?.to_string_lossy().into();
     Some(Clip {
-        name: p.file_stem()?.to_string_lossy().into(),
+        named: names::read(&name, game),
+        name,
         game: game.into(),
         size: m.len(),
         secs: mp4::duration(p).ok()?,
@@ -438,14 +490,18 @@ impl Ui {
             d.rt.BeginDraw();
         }
         d.fill(r(0.0, 0.0, w, ht), ink::BASE);
-        let body = r(0.0, TOP, w, ht - TOP);
+        let body = r(SIDE, 0.0, w - SIDE, ht);
         match self.view {
-            View::Clips => self.clips_view(&mut d, body),
-            View::Edit => self.edit_view(&mut d, body),
-            View::Highlights => self.highlights_view(&mut d, body),
-            View::Settings => self.settings_view(&mut d, body),
+            View::Clips => {
+                self.clips_view(&mut d, body);
+                self.clips_menu(&mut d, r(0.0, 0.0, SIDE, ht));
+            }
+            View::Edit => self.edit_view(&mut d, r(0.0, TOP, w, ht - TOP)),
+            View::Settings => {
+                self.settings_view(&mut d, body);
+                self.settings_menu(&mut d, r(0.0, 0.0, SIDE, ht));
+            }
         }
-        self.header(&mut d, w);
         let ok = unsafe { d.rt.EndDraw(None, None).is_ok() };
         if ok {
             self.d = Some(d);
@@ -462,587 +518,9 @@ impl Ui {
             (false, false) => (ink::RAISED, ink::TEXT),
             (false, true) => (ink::HOVER, ink::TEXT),
         };
-        d.round(a, 7.0, bg);
+        d.round(a, 8.0, bg);
         d.text(label, a, font(13.5, 600).center(), fg);
         self.hit(a, what);
-    }
-
-    fn header(&mut self, d: &mut Draw, w: f32) {
-        d.fill(r(0.0, 0.0, w, TOP), ink::BASE);
-        d.fill(r(0.0, TOP - 1.0, w, 1.0), ink::LINE);
-        // The mark: a moment between two brackets.
-        let (x, y) = (22.0, 21.0);
-        for (bx, dir) in [(x, 1.0f32), (x + 22.0, -1.0)] {
-            let e = |len: f32| if dir > 0.0 { bx } else { bx - len };
-            d.fill(r(e(3.2), y, 3.2, 22.0), ink::AMBER);
-            d.fill(r(e(7.0), y, 7.0, 3.2), ink::AMBER);
-            d.fill(r(e(7.0), y + 18.8, 7.0, 3.2), ink::AMBER);
-        }
-        d.fill(r(x + 9.4, y + 7.0, 3.2, 8.0), ink::TEXT);
-        d.text("fastclip", r(54.0, 14.0, 110.0, 34.0), font(23.0, 700), ink::TEXT);
-
-        let mut x = 166.0;
-        for (label, v) in [("Clips", View::Clips), ("Highlights", View::Highlights), ("Settings", View::Settings)] {
-            let on = self.view == v || (v == View::Clips && self.view == View::Edit);
-            let tw = d.width(label, font(14.5, 600));
-            let a = r(x, 12.0, tw + 28.0, 40.0);
-            let c = if on || self.hot(&Do::Go(v)) { ink::TEXT } else { ink::SOFT };
-            d.text(label, a, font(14.5, 600).center(), c);
-            if on {
-                d.fill(r(x + 14.0, TOP - 3.0, tw, 3.0), ink::AMBER);
-            }
-            self.hit(a, Do::Go(v));
-            x += tw + 28.0;
-        }
-
-        let st = self.status;
-        let rec = st.recording;
-        let b = r(w - 122.0, 14.0, 102.0, 36.0);
-        self.button(d, b, "", Do::Record, false);
-        d.text(if rec { "Stop" } else { "Record" }, r(b.x + 34.0, b.y, 66.0, b.h), font(13.5, 600), ink::TEXT);
-        d.dot(b.x + 20.0, 32.0, 4.5, ink::RED);
-        let label = format!("Save last {}", short(self.cfg.seconds));
-        let bw = d.width(&label, font(13.5, 600)) + 32.0;
-        let x = w - 132.0 - bw;
-        self.button(d, r(x, 14.0, bw, 36.0), &label, Do::SaveNow, st.state == State::Holding);
-        self.tape(d, r(x - 236.0, 12.0, 220.0, 40.0));
-    }
-
-    /// The replay as a strip of tape: it fills from the right, newest last, until the bracket closes.
-    fn tape(&mut self, d: &mut Draw, a: R) {
-        let st = self.status;
-        let want = self.cfg.hold_seconds().max(1) as f32;
-        let full = st.held + 1.5 >= want;
-        let (text, c) = match st.state {
-            _ if st.recording => (format!("Recording {}", clock(st.held as u32)), ink::RED),
-            State::Holding if st.matched => ("Recording the match".into(), ink::TEXT),
-            State::Holding if full => (format!("Holding the last {}", clock(want as u32)), ink::TEXT),
-            State::Holding => (format!("Filling, {} of {}", clock(st.held as u32), clock(want as u32)), ink::SOFT),
-            State::Starting => ("Starting".into(), ink::SOFT),
-            State::Waiting => ("Waiting for a game".into(), ink::SOFT),
-            State::Paused => ("Paused. Click to resume".into(), ink::SOFT),
-            State::Failed => ("Can't record. Retrying".into(), ink::RED),
-            State::Gone => ("Recorder is off. Click to start".into(), ink::RED),
-        };
-        d.text(&text, r(a.x, a.y, a.w, 20.0), font(12.5, 500).right(), c);
-        const N: usize = 44;
-        let lit = match st.state {
-            State::Holding if st.recording => N,
-            State::Holding => ((st.held / want).min(1.0) * N as f32).ceil() as usize,
-            _ => 0,
-        };
-        let gap = a.w / N as f32;
-        for i in 0..N {
-            let on = i >= N - lit;
-            let c = if on { if st.recording { ink::RED } else { ink::AMBER } } else { ink::HOVER };
-            d.fill(r(a.x + i as f32 * gap + gap - 2.5, a.y + 25.0, 2.5, 11.0), c);
-        }
-        let act = Do::Pause;
-        if self.hot(&act) && st.state == State::Holding && !st.recording {
-            let t = r(a.x, a.y, a.w, 20.0);
-            d.fill(t, ink::BASE);
-            d.text("Click to pause", t, font(12.5, 500).right(), ink::TEXT);
-        }
-        self.hit(a, act);
-    }
-
-    fn scroll_bar(&mut self, d: &mut Draw, a: R) {
-        self.scroll = self.scroll.clamp(0.0, (self.content - a.h).max(0.0));
-        if self.content > a.h {
-            let k = a.h / self.content;
-            let hot = self.hot(&Do::ScrollBar) || self.drag == Some(Do::ScrollBar);
-            d.round(r(a.right() - 9.0, a.y + 4.0 + self.scroll * k, 5.0, (a.h * k - 8.0).max(24.0)), 2.5, if hot { ink::FAINT } else { ink::HOVER });
-            self.hit(r(a.right() - 14.0, a.y, 14.0, a.h), Do::ScrollBar);
-        }
-    }
-
-    fn clips_view(&mut self, d: &mut Draw, a: R) {
-        // Games, down the left.
-        let side = r(a.x, a.y, SIDE, a.h);
-        d.fill(r(side.right() - 1.0, a.y, 1.0, a.h), ink::LINE);
-        let mut games: Vec<(String, usize)> = Vec::new();
-        for c in &self.clips {
-            match games.iter_mut().find(|g| g.0 == c.game) {
-                Some(g) => g.1 += 1,
-                None => games.push((c.game.clone(), 1)),
-            }
-        }
-        games.sort_by_key(|g| g.0.to_lowercase());
-        let total = self.clips.len();
-        let rows = std::iter::once((None, total)).chain(games.into_iter().map(|(g, n)| (Some(g), n)));
-        let mut y = a.y + 14.0;
-        for (g, n) in rows {
-            if y + 34.0 > a.bottom() - 84.0 {
-                break;
-            }
-            let row = r(12.0, y, SIDE - 24.0, 34.0);
-            let act = Do::Game(g.clone());
-            let on = self.game == g;
-            if on || self.hot(&act) {
-                d.round(row, 7.0, if on { ink::RAISED } else { ink::PANEL });
-            }
-            let c = if on { ink::TEXT } else { ink::SOFT };
-            d.text(g.as_deref().unwrap_or("All clips"), r(row.x + 12.0, y, row.w - 56.0, 34.0), font(13.5, 600), c);
-            d.text(&n.to_string(), r(row.x, y, row.w - 12.0, 34.0), font(12.5, 500).right(), ink::FAINT);
-            self.hit(row, act);
-            y += 36.0;
-        }
-        let used: u64 = self.clips.iter().map(|c| c.size).sum();
-        d.text(&format!("{} used", megabytes(used)), r(24.0, a.bottom() - 78.0, SIDE - 40.0, 20.0), font(12.5, 500), ink::FAINT);
-        self.button(d, r(12.0, a.bottom() - 50.0, SIDE - 24.0, 36.0), "Open folder", Do::OpenFolder, false);
-
-        // Clips by day.
-        let area = r(side.right(), a.y, a.w - SIDE, a.h);
-        let list: Vec<Clip> = self.clips.iter().filter(|c| self.game.as_ref().is_none_or(|g| *g == c.game)).cloned().collect();
-        if list.is_empty() {
-            self.content = 0.0;
-            if self.loaded {
-                let mid = a.y + a.h / 2.0;
-                let title = if total == 0 { "No clips yet" } else { "No clips from this game" };
-                d.text(title, r(area.x, mid - 44.0, area.w, 34.0), font(23.0, 700).center(), ink::TEXT);
-                let tip = format!("Play something, then press {} to keep the last {}.", self.cfg.hk_clip, short(self.cfg.seconds));
-                d.text(&tip, r(area.x, mid - 6.0, area.w, 24.0), font(14.5, 400).center(), ink::SOFT);
-            }
-            return;
-        }
-        d.clip_begin(area);
-        let pad = 24.0;
-        let gap = 16.0;
-        let inner = area.w - pad * 2.0;
-        let cols = ((inner + gap) / (232.0 + gap)).floor().max(1.0);
-        let cw = (inner - gap * (cols - 1.0)) / cols;
-        let th = cw * 9.0 / 16.0;
-        let ch = th + 58.0;
-        let mut y = area.y + 18.0 - self.scroll;
-        let mut i = 0;
-        while i < list.len() {
-            let day = day_name(&list[i].when);
-            let n = list[i..].iter().take_while(|c| day_name(&c.when) == day).count();
-            d.text(&day, r(area.x + pad, y, inner, 30.0), font(17.0, 700), ink::TEXT);
-            y += 40.0;
-            for (k, c) in list[i..i + n].iter().enumerate() {
-                let col = (k as f32) % cols;
-                let cell = r(area.x + pad + col * (cw + gap), y + (k as f32 / cols).floor() * (ch + 12.0), cw, ch);
-                if cell.bottom() > area.y && cell.y < area.bottom() {
-                    self.card(d, cell, th, c, area);
-                }
-            }
-            y += (n as f32 / cols).ceil() * (ch + 12.0) + 14.0;
-            i += n;
-        }
-        self.content = y + self.scroll - area.y;
-        self.scroll_bar(d, area);
-        d.clip_end();
-    }
-
-    fn card(&mut self, d: &mut Draw, a: R, th: f32, c: &Clip, area: R) {
-        let act = Do::OpenClip(c.path.clone());
-        let hot = self.hot(&act);
-        let pic = r(a.x, a.y, a.w, th);
-        d.fill(pic, ink::PANEL);
-        match self.thumbs.get(&c.path) {
-            Some(Some(b)) => d.image(b, pic),
-            Some(None) => d.text("No preview", pic, font(12.5, 500).center(), ink::FAINT),
-            None => {
-                if self.asked.insert(c.path.clone()) {
-                    let _ = self.thumb_tx.send(c.path.clone());
-                }
-            }
-        }
-        let t = clock(c.secs.round() as u32);
-        let tw = d.width(&t, font(12.0, 600)) + 14.0;
-        let tag = r(pic.right() - tw - 8.0, pic.bottom() - 30.0, tw, 22.0);
-        d.round_a(tag, 5.0, 0x0a0a0b, 0.82);
-        d.text(&t, tag, font(12.0, 600).center(), ink::TEXT);
-        if hot {
-            d.outline(pic, 0.0, ink::AMBER, 2.0);
-        }
-        d.text(&title(c), r(a.x, a.y + th + 8.0, a.w, 22.0), font(14.0, 600), ink::TEXT);
-        let time = format!("{:02}:{:02}", c.when.wHour, c.when.wMinute);
-        let info = format!("{}, {}", if self.game.is_some() { &time } else { &c.game }, megabytes(c.size));
-        d.text(&info, r(a.x, a.y + th + 29.0, a.w, 20.0), font(12.5, 400), ink::FAINT);
-        let top = a.y.max(area.y);
-        self.hit(r(a.x, top, a.w, a.bottom().min(area.bottom()) - top), act);
-    }
-
-    fn screen_rect(&self) -> R {
-        let (w, ht) = self.size();
-        r(20.0, TOP + 16.0, w - PANEL - 40.0, ht - TOP - 16.0 - 172.0)
-    }
-
-    fn strip_rect(&self) -> R {
-        let (w, ht) = self.size();
-        r(34.0, ht - 96.0, w - PANEL - 68.0, 60.0)
-    }
-
-    fn edit_view(&mut self, d: &mut Draw, a: R) {
-        let Some(e) = self.edit.take() else { return };
-        let screen = self.screen_rect();
-        d.fill(screen, ink::DEEP);
-        if !e.ready {
-            d.text("Opening", screen, font(13.5, 500).center(), ink::FAINT);
-        }
-
-        // Transport.
-        let y = screen.bottom() + 12.0;
-        let play = r(20.0, y, 44.0, 40.0);
-        let hot = self.hot(&Do::Play);
-        d.round(play, 7.0, if hot { ink::HOVER } else { ink::RAISED });
-        let (cx, cy) = (play.x + 22.0, play.y + 20.0);
-        if e.player.as_ref().is_some_and(|p| p.playing()) {
-            d.fill(r(cx - 6.0, cy - 7.0, 4.0, 14.0), ink::TEXT);
-            d.fill(r(cx + 2.0, cy - 7.0, 4.0, 14.0), ink::TEXT);
-        } else {
-            d.triangle([(cx - 5.0, cy - 8.0), (cx + 8.0, cy), (cx - 5.0, cy + 8.0)], ink::TEXT);
-        }
-        self.hit(play, Do::Play);
-        self.button(d, r(72.0, y, 74.0, 40.0), if e.muted { "Unmute" } else { "Mute" }, Do::Mute, false);
-        d.text(&tenths(e.at), r(160.0, y, 80.0, 40.0), font(15.0, 600), ink::TEXT);
-        let kept = e.end - e.start;
-        let trimmed = is_trimmed(&e);
-        let right = r(screen.x, y, screen.w, 40.0);
-        if trimmed {
-            self.button(d, r(right.right() - 92.0, y, 92.0, 40.0), "Undo trim", Do::ResetTrim, false);
-            d.text(&format!("Keeping {} of {}", tenths(kept), tenths(e.clip.secs)), r(240.0, y, (right.right() - 104.0 - 240.0).max(0.0), 40.0), font(13.5, 500).right(), ink::AMBER);
-        } else {
-            d.text("Drag the ends to trim", right, font(13.5, 400).right(), ink::FAINT);
-        }
-
-        // Timeline.
-        let s = self.strip_rect();
-        d.fill(s, ink::PANEL);
-        let n = e.film.len().max(1) as f32;
-        for (i, b) in e.film.iter().enumerate() {
-            if let Some(b) = b {
-                d.image(b, r(s.x + s.w / n * i as f32, s.y, s.w / n, s.h));
-            }
-        }
-        let px = |t: f64| s.x + (t / e.clip.secs.max(0.01)) as f32 * s.w;
-        let (x0, x1) = (px(e.start), px(e.end));
-        d.fill_a(r(s.x, s.y, x0 - s.x, s.h), ink::BASE, 0.78);
-        d.fill_a(r(x1, s.y, s.right() - x1, s.h), ink::BASE, 0.78);
-        d.fill(r(x0, s.y - 3.0, x1 - x0, 3.0), ink::AMBER);
-        d.fill(r(x0, s.bottom(), x1 - x0, 3.0), ink::AMBER);
-        self.hit(r(s.x - 14.0, s.y - 8.0, s.w + 28.0, s.h + 16.0), Do::Seek);
-        for (x, left, act) in [(x0, true, Do::DragIn), (x1, false, Do::DragOut)] {
-            let on = self.hot(&act) || self.drag.as_ref() == Some(&act);
-            let b = r(if left { x - 12.0 } else { x }, s.y - 3.0, 12.0, s.h + 6.0);
-            d.round(b, 3.0, if on { ink::AMBER_HI } else { ink::AMBER });
-            d.fill(r(b.x + 5.0, b.y + 24.0, 2.0, b.h - 48.0), ink::ON_AMBER);
-            self.hit(b.pad(-5.0, -5.0), act);
-        }
-        let p = px(e.at).clamp(s.x, s.right());
-        d.fill(r(p - 1.0, s.y - 8.0, 2.0, s.h + 16.0), ink::TEXT);
-
-        // What to do with it.
-        let panel = r(a.w - PANEL, a.y, PANEL, a.h);
-        d.fill(panel, ink::PANEL);
-        d.fill(r(panel.x, a.y, 1.0, a.h), ink::LINE);
-        let (x, w) = (panel.x + 20.0, PANEL - 40.0);
-        let mut y = a.y + 20.0;
-        let name = r(x - 8.0, y - 4.0, w + 16.0, 34.0);
-        if let Some(t) = &e.rename {
-            d.round(name, 6.0, ink::DEEP);
-            d.outline(name, 6.0, ink::AMBER, 1.5);
-            let tw = d.width(t, font(16.0, 600));
-            let shift = (tw - w + 4.0).max(0.0);
-            d.clip_begin(name.pad(6.0, 2.0));
-            d.text(t, r(x - shift, y, tw + 40.0, 26.0), font(16.0, 600), ink::TEXT);
-            d.fill(r(x - shift + tw + 1.0, y + 4.0, 1.5, 18.0), ink::AMBER);
-            d.clip_end();
-        } else {
-            if self.hot(&Do::Rename) {
-                d.round(name, 6.0, ink::RAISED);
-            }
-            d.text(&title(&e.clip), r(x, y, w, 26.0), font(16.0, 700), ink::TEXT);
-        }
-        self.hit(name, Do::Rename);
-        y += 34.0;
-        let when = &e.clip.when;
-        d.text(&format!("{}, {}", e.clip.game, day_name(when)), r(x, y, w, 20.0), font(13.0, 400), ink::SOFT);
-        y += 20.0;
-        d.text(&format!("{}, {}", clock(e.clip.secs.round() as u32), megabytes(e.clip.size)), r(x, y, w, 20.0), font(13.0, 400), ink::SOFT);
-        y += 40.0;
-
-        d.text("Size to share", r(x, y, w, 20.0), font(13.5, 600), ink::TEXT);
-        y += 28.0;
-        let sizes = [(0, "Full"), (10, "10 MB"), (25, "25 MB"), (50, "50 MB")].map(|(m, l)| (l.to_string(), Do::Size(m), e.limit == m));
-        self.segments(d, r(x, y, w, 34.0), &sizes);
-        y += 44.0;
-        let full = (e.clip.size as f64 * kept / e.clip.secs.max(0.1)) as u64;
-        let says = match e.limit {
-            0 => format!("About {}, at original quality.", megabytes(full)),
-            m if full <= m * 1_000_000 => format!("Already fits: about {}, untouched.", megabytes(full)),
-            m => format!("Re-encoded to fit in {m} MB."),
-        };
-        d.text(&says, r(x, y, w, 20.0), font(12.5, 400), ink::FAINT);
-        y += 34.0;
-        if let Some(p) = &self.job {
-            let k = p.load(Relaxed).min(1000) as f32 / 1000.0;
-            let b = r(x, y, w, 42.0);
-            d.round(b, 7.0, ink::RAISED);
-            d.clip_begin(r(b.x, b.y, b.w * k, b.h));
-            d.round(b, 7.0, 0x7a5a1e);
-            d.clip_end();
-            d.text(&format!("Working, {:.0}%", k * 100.0), b, font(13.5, 600).center(), ink::TEXT);
-        } else {
-            self.button(d, r(x, y, w, 42.0), "Copy clip", Do::Copy, true);
-        }
-        y += 50.0;
-        if trimmed {
-            self.button(d, r(x, y, w, 38.0), "Save trim as new clip", Do::SaveTrim, false);
-            y += 46.0;
-        }
-        if let Some((t, bad)) = &self.note {
-            d.para(t, r(x, y + 2.0, w, 60.0), font(13.0, 500), if *bad { ink::RED } else { ink::AMBER });
-        }
-        let by = a.bottom() - 54.0;
-        self.button(d, r(x, by, w / 2.0 - 4.0, 36.0), "Show file", Do::Show, false);
-        self.button(d, r(x + w / 2.0 + 4.0, by, w / 2.0 - 4.0, 36.0), "Delete", Do::Delete, false);
-        self.edit = Some(e);
-    }
-
-    fn segments(&mut self, d: &mut Draw, a: R, items: &[(String, Do, bool)]) {
-        d.round(a, 7.0, ink::DEEP);
-        let w = a.w / items.len() as f32;
-        for (i, (label, act, on)) in items.iter().enumerate() {
-            let c = r(a.x + w * i as f32, a.y, w, a.h);
-            if *on {
-                d.round(c.pad(3.0, 3.0), 5.0, ink::HOVER);
-            }
-            let fg = if *on || self.hot(act) { ink::TEXT } else { ink::SOFT };
-            d.text(label, c, font(13.0, if *on { 600 } else { 500 }).center(), fg);
-            self.hit(c, act.clone());
-        }
-    }
-
-    fn toggle(&mut self, d: &mut Draw, right: f32, y: f32, on: bool, act: Do) {
-        let a = r(right - 44.0, y, 44.0, 24.0);
-        let hot = self.hot(&act);
-        d.round(a, 12.0, if on { if hot { ink::AMBER_HI } else { ink::AMBER } } else if hot { ink::FAINT } else { ink::HOVER });
-        d.dot(if on { a.right() - 12.0 } else { a.x + 12.0 }, y + 12.0, 8.0, if on { ink::ON_AMBER } else { ink::TEXT });
-        self.hit(a.pad(-6.0, -6.0), act);
-    }
-
-    fn stepper(&mut self, d: &mut Draw, a: R, secs: u32, make: impl Fn(u32) -> Do, big: bool) {
-        for (x, up) in [(a.x, false), (a.right() - a.h, true)] {
-            let act = make(step(secs, up));
-            let b = r(x, a.y, a.h, a.h);
-            d.round(b, 7.0, if self.hot(&act) { ink::HOVER } else { ink::RAISED });
-            let (cx, cy) = (b.x + a.h / 2.0, b.y + a.h / 2.0);
-            d.fill(r(cx - 6.0, cy - 1.0, 12.0, 2.0), ink::TEXT);
-            if up {
-                d.fill(r(cx - 1.0, cy - 6.0, 2.0, 12.0), ink::TEXT);
-            }
-            self.hit(b, act);
-        }
-        d.text(&clock(secs), a, font(if big { 34.0 } else { 16.0 }, 700).center(), ink::TEXT);
-    }
-
-    fn highlights_view(&mut self, d: &mut Draw, a: R) {
-        d.clip_begin(a);
-        let w = 700.0f32.min(a.w - 64.0);
-        let x = a.x + (a.w - w) / 2.0;
-        let right = x + w;
-        let mut y = a.y + 28.0 - self.scroll;
-        d.text("Whole matches", r(x, y, w, 30.0), font(20.0, 700), ink::TEXT);
-        let gb = self.cfg.mbps as f32 * 0.45;
-        let about = format!("Starts and ends with the game. Up to {gb:.0} GB an hour. {}", match self.cfg.matches {
-            0 | matches::ALL => "",
-            _ => "Older ones are deleted, unless you rename them.",
-        });
-        d.text(&about, r(x, y + 32.0, w, 20.0), font(13.5, 400), ink::SOFT);
-        y += 66.0;
-        d.round(r(x, y, w, 62.0), 10.0, ink::PANEL);
-        d.text("Matches to keep", r(x + 20.0, y + 14.0, 260.0, 34.0), font(14.0, 600), ink::TEXT);
-        let items: Vec<_> = [("Off", 0), ("3", 3), ("10", 10), ("All", matches::ALL)].map(|(l, n)| (l.to_string(), Do::Matches(n), self.cfg.matches == n)).into();
-        self.segments(d, r(right - 320.0, y + 14.0, 300.0, 34.0), &items);
-        y += 92.0;
-        d.text("Clips that save themselves", r(x, y, w, 30.0), font(20.0, 700), ink::TEXT);
-        y += 34.0;
-        d.text("Plays close together become one clip, from before the first to after the last.", r(x, y, w, 20.0), font(13.5, 400), ink::SOFT);
-        y += 40.0;
-        for (i, game) in GAMES.into_iter().enumerate() {
-            let rule = self.cfg.rules[i].clone();
-            let ht = if rule.on { 262.0 } else { 72.0 };
-            let card = r(x, y, w, ht);
-            d.round(card, 10.0, ink::PANEL);
-            let (lx, rx) = (x + 20.0, right - 20.0);
-            d.text(game.name(), r(lx, y + 13.0, w * 0.6, 24.0), font(16.0, 700), ink::TEXT);
-            let failed = self.note.clone().filter(|_| self.failed == Some(game) && !rule.on);
-            let about = match (game, failed) {
-                (_, Some((e, _))) => (e, ink::RED),
-                (Game::League, _) => ("Works on its own while a match is running.".to_string(), ink::SOFT),
-                (Game::Dota, _) if rule.on => ("Now add -gamestateintegration to its launch options in Steam.".to_string(), ink::SOFT),
-                (_, _) if rule.on => ("Set up. If the game is open, restart it once.".to_string(), ink::SOFT),
-                (Game::RocketLeague, _) => ("Switches on the game's own Stats API.".to_string(), ink::SOFT),
-                (_, _) => ("Adds a small FastClip file to the game's settings folder.".to_string(), ink::SOFT),
-            };
-            d.text(&about.0, r(lx, y + 37.0, w - 110.0, 20.0), font(13.0, 400), about.1);
-            self.toggle(d, rx, y + 24.0, rule.on, Do::Rule(i, Rule { on: !rule.on, ..rule.clone() }));
-            if rule.on {
-                let mut cy = y + 78.0;
-                d.text("Record", r(lx, cy, 200.0, 34.0), font(14.0, 600), ink::TEXT);
-                let events = game.events();
-                for (k, (kind, label)) in events.iter().enumerate() {
-                    let (on, next) = (rule.has(*kind), rule.flip(*kind));
-                    let b = r(rx - (events.len() - k) as f32 * 102.0 + 6.0, cy, 96.0, 34.0);
-                    let act = Do::Rule(i, next);
-                    d.round(b, 7.0, if on { ink::AMBER } else if self.hot(&act) { ink::HOVER } else { ink::RAISED });
-                    d.text(label, b, font(13.0, 600).center(), if on { ink::ON_AMBER } else { ink::SOFT });
-                    self.hit(b, act);
-                }
-                cy += 46.0;
-                let fewest = format!("Fewest {} worth a clip", events[0].1.to_lowercase());
-                d.text(&fewest, r(lx, cy, 260.0, 34.0), font(14.0, 600), ink::TEXT);
-                let items: Vec<_> = (1..=5).map(|n| (n.to_string(), Do::Rule(i, Rule { least: n, ..rule.clone() }), rule.least == n)).collect();
-                self.segments(d, r(rx - 300.0, cy, 300.0, 34.0), &items);
-                cy += 46.0;
-                d.text("Start before the first", r(lx, cy, 260.0, 34.0), font(14.0, 600), ink::TEXT);
-                let base = rule.clone();
-                self.stepper(d, r(rx - 170.0, cy, 170.0, 34.0), rule.before, |s| Do::Rule(i, Rule { before: s.min(120), ..base.clone() }), false);
-                cy += 42.0;
-                d.text("Keep going after the last", r(lx, cy, 260.0, 34.0), font(14.0, 600), ink::TEXT);
-                self.stepper(d, r(rx - 170.0, cy, 170.0, 34.0), rule.after, |s| Do::Rule(i, Rule { after: s.min(120), ..base.clone() }), false);
-            }
-            y += ht + 12.0;
-        }
-        d.text("Everything else", r(x, y + 12.0, w, 26.0), font(17.0, 700), ink::TEXT);
-        let tip = format!("Not automatic. Press {} right after a moment to save it, in any game or app, such as Discord.", self.cfg.hk_clip);
-        d.text(&tip, r(x, y + 40.0, w, 20.0), font(13.0, 400), ink::SOFT);
-        y += 74.0;
-        let found = self.found.get_or_insert_with(|| {
-            let mut v: Vec<String> = games::installed().into_iter().map(|g| g.name).filter(|n| GAMES.iter().all(|g| g.name() != n)).collect();
-            v.sort_by_key(|n| n.to_lowercase());
-            v.dedup();
-            v
-        });
-        if !found.is_empty() {
-            let rows = found.len().div_ceil(2) as f32;
-            let card = r(x, y, w, 50.0 + rows * 26.0);
-            d.outline(card, 10.0, ink::LINE, 1.0);
-            d.text("Games found on this PC", r(x + 20.0, y + 12.0, w - 40.0, 20.0), font(13.0, 600), ink::SOFT);
-            for (i, name) in found.iter().enumerate() {
-                let (col, row) = ((i % 2) as f32, (i / 2) as f32);
-                d.text(name, r(x + 20.0 + col * w / 2.0, y + 38.0 + row * 26.0, w / 2.0 - 36.0, 22.0), font(14.0, 500), ink::TEXT);
-            }
-            y += card.h + 24.0;
-        }
-        self.content = y + self.scroll - a.y;
-        self.scroll_bar(d, a);
-        d.clip_end();
-    }
-
-    fn settings_view(&mut self, d: &mut Draw, a: R) {
-        d.clip_begin(a);
-        let w = 700.0f32.min(a.w - 64.0);
-        let x = a.x + (a.w - w) / 2.0;
-        let right = x + w;
-        let mut y = a.y + 28.0 - self.scroll;
-        let c = self.cfg.clone();
-
-        // How far back: the one setting that matters, so it gets the room.
-        d.text("How far back should FastClip remember?", r(x, y, w, 30.0), font(20.0, 700), ink::TEXT);
-        y += 44.0;
-        self.stepper(d, r(x, y, 232.0, 52.0), c.seconds, Do::Length, true);
-        let presets = [15, 30, 60, 120, 300, 600, 1800, 3600];
-        let (px, pw) = (x + 256.0, (w - 256.0 - 24.0) / 4.0);
-        for (i, s) in presets.into_iter().enumerate() {
-            let b = r(px + (i % 4) as f32 * (pw + 8.0), y - 6.0 + (i / 4) as f32 * 36.0, pw, 30.0);
-            let act = Do::Length(s);
-            let on = c.seconds == s;
-            d.round(b, 6.0, if on { ink::AMBER } else if self.hot(&act) { ink::HOVER } else { ink::RAISED });
-            d.text(&short(s), b, font(13.0, 600).center(), if on { ink::ON_AMBER } else { ink::TEXT });
-            self.hit(b, act);
-        }
-        y += 72.0;
-        let mb = c.hold_seconds() as u64 * (c.mbps as u64 * 1000 + 192) * 125;
-        let place = if c.in_memory { "of memory" } else { "of disk space, in a temporary file" };
-        d.text(&format!("Uses about {} {place}.", megabytes(mb)), r(x, y, w, 20.0), font(13.0, 400), ink::SOFT);
-        y += 40.0;
-
-        let row = |d: &mut Draw, y: &mut f32, name: &str, about: &str| -> f32 {
-            d.fill(r(x, *y, w, 1.0), ink::LINE);
-            let ht = if about.is_empty() { 58.0 } else { 70.0 };
-            let at = *y;
-            if about.is_empty() {
-                d.text(name, r(x, at, w * 0.5, ht), font(14.5, 600), ink::TEXT);
-            } else {
-                d.text(name, r(x, at + 13.0, w * 0.6, 22.0), font(14.5, 600), ink::TEXT);
-                d.text(about, r(x, at + 35.0, w - 190.0, 20.0), font(13.0, 400), ink::SOFT);
-            }
-            *y += ht;
-            at + (ht - 34.0) / 2.0
-        };
-        let heading = |d: &mut Draw, y: &mut f32, t: &str| {
-            *y += 26.0;
-            d.text(t, r(x, *y, w, 26.0), font(16.0, 700), ink::TEXT);
-            *y += 36.0;
-        };
-
-        heading(d, &mut y, "Shortcuts");
-        let (t, quick) = (self.status.taken, c.quick_seconds);
-        for (i, (k, name, about, set)) in [
-            (Key::Clip, "Save a clip", format!("Keeps the last {}.", short(c.seconds)), &c.hk_clip),
-            (Key::Quick, "Save a short clip", format!("Keeps the last {}.", short(quick)), &c.hk_quick),
-            (Key::Record, "Record", "Starts recording, and stops it again.".to_string(), &c.hk_record),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let taken = t >> i & 1 == 1;
-            let about = if taken { "Another program is using this one. Pick a different key.".to_string() } else { about };
-            let cy = row(d, &mut y, name, &about);
-            let b = r(right - 150.0, cy, 150.0, 34.0);
-            let on = self.listening == Some(k);
-            d.round(b, 7.0, if self.hot(&Do::Listen(k)) { ink::HOVER } else { ink::RAISED });
-            if on || taken {
-                d.outline(b, 7.0, if on { ink::AMBER } else { ink::RED }, 1.5);
-            }
-            d.text(if on { "Press a key" } else { set }, b, font(13.5, 600).center(), if on { ink::AMBER } else { ink::TEXT });
-            self.hit(b, Do::Listen(k));
-        }
-        let cy = row(d, &mut y, "Short clip length", "");
-        self.stepper(d, r(right - 150.0, cy, 150.0, 34.0), quick, Do::QuickLength, false);
-
-        heading(d, &mut y, "Picture");
-        let seg = |v: &[(&str, Do, bool)]| -> Vec<(String, Do, bool)> { v.iter().map(|(l, a, o)| (l.to_string(), a.clone(), *o)).collect() };
-        let cy = row(d, &mut y, "Resolution", "");
-        self.segments(d, r(right - 340.0, cy, 340.0, 34.0), &seg(&[("720p", Do::Height(720), c.height == 720), ("1080p", Do::Height(1080), c.height == 1080), ("1440p", Do::Height(1440), c.height == 1440), ("Native", Do::Height(0), c.height == 0)]));
-        let cy = row(d, &mut y, "Frames per second", "");
-        self.segments(d, r(right - 240.0, cy, 240.0, 34.0), &seg(&[("30", Do::Fps(30), c.fps == 30), ("60", Do::Fps(60), c.fps == 60), ("120", Do::Fps(120), c.fps == 120)]));
-        let cy = row(d, &mut y, "Quality", "");
-        self.segments(d, r(right - 340.0, cy, 340.0, 34.0), &seg(&[("8 Mbps", Do::Mbps(8), c.mbps == 8), ("16 Mbps", Do::Mbps(16), c.mbps == 16), ("30 Mbps", Do::Mbps(30), c.mbps == 30), ("50 Mbps", Do::Mbps(50), c.mbps == 50)]));
-        if self.displays > 1 {
-            let cy = row(d, &mut y, "Screen", "");
-            let n = self.displays.min(4);
-            let items: Vec<_> = (0..n as u32).map(|i| (if i == 0 { "Main".into() } else { (i + 1).to_string() }, Do::Display(i), c.display == i)).collect();
-            self.segments(d, r(right - 70.0 * n as f32, cy, 70.0 * n as f32, 34.0), &items);
-        }
-
-        heading(d, &mut y, "Sound");
-        let cy = row(d, &mut y, "Record my microphone", "Mixed in with the game.");
-        self.toggle(d, right, cy + 5.0, c.mic, Do::Mic);
-        let cy = row(d, &mut y, "Play a sound when a clip is saved", "");
-        self.toggle(d, right, cy + 5.0, c.chime, Do::Chime);
-
-        heading(d, &mut y, "Running");
-        let cy = row(d, &mut y, "Start with Windows", "Sits in the tray, ready before you play.");
-        self.toggle(d, right, cy + 5.0, self.autostart, Do::Autostart);
-        let cy = row(d, &mut y, "Only while a game is in front", "Rests the rest of the time, so your desktop isn't recorded.");
-        self.toggle(d, right, cy + 5.0, c.games_only, Do::GamesOnly);
-        let cy = row(d, &mut y, "Keep the replay in", "Disk keeps memory use tiny however far back you go.");
-        self.segments(d, r(right - 170.0, cy, 170.0, 34.0), &seg(&[("Disk", Do::InMemory(false), !c.in_memory), ("Memory", Do::InMemory(true), c.in_memory)]));
-        let cy = row(d, &mut y, "Clips folder", &c.folder.display().to_string());
-        self.button(d, r(right - 110.0, cy, 110.0, 34.0), "Change", Do::Folder, false);
-        d.fill(r(x, y, w, 1.0), ink::LINE);
-        y += 18.0;
-        let engine = self.engine.replace('\n', "   ");
-        d.text(&engine, r(x, y, w, 20.0), font(12.5, 400), ink::FAINT);
-        y += 44.0;
-        self.content = y + self.scroll - a.y;
-        self.scroll_bar(d, a);
-        d.clip_end();
     }
 
     // ---- behaviour ----
@@ -1052,6 +530,8 @@ impl Ui {
         self.edit = None;
         self.note = None;
         self.view = v;
+        self.failed = None;
+        self.found = None;
         self.scroll = 0.0;
         self.place_screen();
         unsafe {
@@ -1091,10 +571,11 @@ impl Ui {
                 None
             }
         };
-        const FRAMES: usize = 10;
+        const FRAMES: usize = 12;
         let (post, p, secs) = (self.post(), clip.path.clone(), clip.secs);
         std::thread::spawn(move || {
             media::start_worker();
+            post.send(News::Keys(p.clone(), mp4::keyframes(&p).unwrap_or_default()));
             let r = media::film_strip(&p, secs, FRAMES, 120, |i, pic| {
                 post.send(News::Film(p.clone(), i, pic));
                 true
@@ -1103,7 +584,7 @@ impl Ui {
                 util::log(&format!("no film strip: {e}"));
             }
         });
-        self.edit = Some(Edit { end: clip.secs, clip, player, start: 0.0, at: 0.0, film: vec![None; FRAMES], limit: 10, rename: None, muted: false, ready: false });
+        self.edit = Some(Edit { parts: vec![(0.0, clip.secs)], part: 0, keys: Vec::new(), jump: None, clip, player, at: 0.0, film: vec![None; FRAMES], limit: 10, rename: None, muted: false, ready: false });
         self.place_screen();
         unsafe {
             SetTimer(Some(self.hwnd), 2, 33, None);
@@ -1121,47 +602,6 @@ impl Ui {
         std::thread::spawn(move || {
             media::start_worker();
             post.send(News::Job(f(&p)));
-        });
-    }
-
-    fn copy(&mut self) {
-        let Some(e) = &self.edit else { return };
-        let (src, from, to, trimmed) = (e.clip.path.clone(), e.start, e.end, is_trimmed(e));
-        let limit = e.limit * 1_000_000;
-        let est = e.clip.size as f64 * (to - from) / e.clip.secs.max(0.1);
-        let name = e.clip.name.clone();
-        self.job(move |progress| {
-            let say = |e: &dyn std::fmt::Display| e.to_string();
-            let fits = |p: &Path| limit == 0 || p.metadata().is_ok_and(|m| m.len() <= limit);
-            let mut out = src.clone();
-            if trimmed || !fits(&src) {
-                std::fs::create_dir_all(share_dir()).map_err(|e| say(&e))?;
-                out = share_dir().join(format!("{name}.mp4"));
-                // Cutting costs no quality, so only re-encode when that isn't small enough.
-                let cut = trimmed && (limit == 0 || est <= limit as f64 * 1.1);
-                if !(cut && mp4::trim(&src, &out, from, to).is_ok() && fits(&out)) {
-                    if limit == 0 {
-                        return Err("Couldn't trim this file.".into());
-                    }
-                    media::shrink(&src, &out, from, to, limit, progress).map_err(|e| e.message())?;
-                }
-            }
-            media::copy_file(&out).map_err(|e| e.message())?;
-            Ok(format!("Copied, {}. Paste it into a chat.", megabytes(out.metadata().map_or(0, |m| m.len()))))
-        });
-    }
-
-    fn save_trim(&mut self) {
-        let Some(e) = &self.edit else { return };
-        let (src, from, to) = (e.clip.path.clone(), e.start, e.end);
-        self.job(move |_| {
-            let stem = src.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            let out = (1..)
-                .map(|n| src.with_file_name(if n == 1 { format!("{stem} cut.mp4") } else { format!("{stem} cut {n}.mp4") }))
-                .find(|p| !p.exists())
-                .unwrap();
-            mp4::trim(&src, &out, from, to).map_err(|e| e.to_string())?;
-            Ok("Saved as a new clip. The original is unchanged.".into())
         });
     }
 
@@ -1186,8 +626,10 @@ impl Ui {
                 for c in self.clips.iter_mut().filter(|c| c.path == e.clip.path) {
                     c.path = to.clone();
                     c.name = t.clone();
+                    c.named = names::read(&t, &c.game);
                 }
                 e.clip.path = to;
+                e.clip.named = names::read(&t, &e.clip.game);
                 e.clip.name = t;
             }
             Err(err) => self.note = Some((format!("Couldn't rename it: {err}"), true)),
@@ -1216,22 +658,35 @@ impl Ui {
             Do::Record => recorder::tell(recorder::RECORD, 0),
             Do::Pause if self.status.state == State::Gone => recorder::ensure_running(),
             Do::Pause => recorder::tell(recorder::PAUSE, 0),
-            Do::Game(g) => {
-                self.game = g;
+            Do::Page(p) => {
+                if self.view != View::Settings {
+                    self.go(View::Settings);
+                }
+                self.note = None;
+                self.failed = None;
+                self.found = None;
+                self.page = p;
+                self.scroll = 0.0;
+            }
+            Do::List(g) => {
+                self.show = g;
                 self.scroll = 0.0;
             }
             Do::OpenFolder => media::open_folder(&self.cfg.folder),
             Do::OpenClip(p) => self.open_clip(&p),
             Do::Play => {
-                if let Some(Edit { player: Some(p), start, end, .. }) = &self.edit {
-                    if p.playing() {
-                        p.pause();
-                    } else {
-                        if p.time() < *start - 0.05 || p.time() >= *end - 0.1 {
-                            p.seek(*start, true);
-                        }
-                        p.play();
-                    }
+                if let Some(e) = &mut self.edit {
+                    e.toggle_play();
+                }
+            }
+            Do::Split => {
+                if let Some(e) = &mut self.edit {
+                    e.split();
+                }
+            }
+            Do::RemovePart => {
+                if let Some(e) = &mut self.edit {
+                    e.remove_part();
                 }
             }
             Do::Mute => {
@@ -1244,14 +699,14 @@ impl Ui {
             }
             Do::ResetTrim => {
                 if let Some(e) = &mut self.edit {
-                    (e.start, e.end) = (0.0, e.clip.secs);
+                    (e.parts, e.part) = (vec![(0.0, e.clip.secs)], 0);
                 }
             }
             Do::Rename => {
                 if let Some(e) = &mut self.edit {
                     if e.rename.is_none() {
                         let t = title(&e.clip);
-                        e.rename = Some(if t.starts_with("Clip at ") { String::new() } else { t });
+                        e.rename = Some(if e.clip.named.what == "Clip" { String::new() } else { t });
                     }
                 }
             }
@@ -1262,7 +717,7 @@ impl Ui {
                 self.note = None;
             }
             Do::Copy => self.copy(),
-            Do::SaveTrim => self.save_trim(),
+            Do::SaveParts(one) => self.save_parts(one),
             Do::Show => {
                 if let Some(e) = &self.edit {
                     media::show_in_folder(&e.clip.path);
@@ -1287,7 +742,8 @@ impl Ui {
             Do::QuickLength(s) => set(self, &|c| c.quick_seconds = s),
             Do::Height(v) => set(self, &|c| c.height = v),
             Do::Fps(v) => set(self, &|c| c.fps = v),
-            Do::Mbps(v) => set(self, &|c| c.mbps = v),
+            Do::Quality(v) => set(self, &|c| c.quality = v),
+            Do::Watermark => set(self, &|c| c.watermark = !c.watermark),
             Do::Display(v) => set(self, &|c| c.display = v),
             Do::Mic => set(self, &|c| c.mic = !c.mic),
             Do::Chime => set(self, &|c| c.chime = !c.chime),
@@ -1312,33 +768,42 @@ impl Ui {
                 set(self, &|c| c.rules[i] = rule.clone());
             }
             Do::Listen(k) => self.listen(if self.listening == Some(k) { None } else { Some(k) }),
-            Do::Folder | Do::Seek | Do::DragIn | Do::DragOut | Do::ScrollBar => {}
+            Do::Choose(g) => set(self, &|c| c.choose(g.clone())),
+            Do::AddGame(name, exe) => {
+                let g = Choice { exe, ..self.cfg.choice(&name) };
+                set(self, &|c| c.choose(g.clone()));
+                self.act(Do::Page(Page::Game(name)));
+            }
+            Do::Forget(name) => {
+                set(self, &|c| c.games.retain(|g| g.name != name));
+                self.act(Do::Page(Page::Add));
+            }
+            Do::Folder | Do::PickGame | Do::Seek | Do::DragIn(_) | Do::DragOut(_) | Do::ScrollBar => {}
         }
     }
 
     fn drag_to(&mut self, x: f32, y: f32) {
         if self.drag == Some(Do::ScrollBar) {
-            let view = self.size().1 - TOP;
-            self.scroll = ((y - TOP) / view * self.content - view / 2.0).clamp(0.0, (self.content - view).max(0.0));
+            let p = self.port;
+            self.scroll = ((y - p.y) / p.h * self.content - p.h / 2.0).clamp(0.0, (self.content - p.h).max(0.0));
             return;
         }
         let s = self.strip_rect();
         let Some(e) = &mut self.edit else { return };
         let t = ((x - s.x) / s.w).clamp(0.0, 1.0) as f64 * e.clip.secs;
-        const LEAST: f64 = 0.5;
         let t = match self.drag {
-            Some(Do::DragIn) => {
-                e.start = t.min(e.end - LEAST).max(0.0);
-                e.start
+            Some(Do::DragIn(i)) => e.set_start(i, t),
+            Some(Do::DragOut(i)) => e.set_end(i, t),
+            Some(Do::Seek) => {
+                if let Some(i) = e.part_at(t) {
+                    e.part = i;
+                }
+                t
             }
-            Some(Do::DragOut) => {
-                e.end = t.max(e.start + LEAST).min(e.clip.secs);
-                e.end
-            }
-            Some(Do::Seek) => t,
             _ => return,
         };
         e.at = t;
+        e.jump = None;
         if let Some(p) = &e.player {
             p.pause();
             p.seek(t, true);
@@ -1348,7 +813,7 @@ impl Ui {
     fn mouse_down(&mut self, x: f32, y: f32) {
         let what = self.hits.iter().rev().find(|(a, _)| a.has(x, y)).map(|(_, w)| w.clone());
         match what {
-            Some(w @ (Do::Seek | Do::DragIn | Do::DragOut | Do::ScrollBar)) => {
+            Some(w @ (Do::Seek | Do::DragIn(_) | Do::DragOut(_) | Do::ScrollBar)) => {
                 self.finish_rename(true);
                 self.drag = Some(w.clone());
                 unsafe {
@@ -1424,14 +889,20 @@ impl Ui {
             match vk {
                 VK_ESCAPE => self.go(View::Clips),
                 VK_SPACE => self.act(Do::Play),
+                VK_DELETE if self.edit.as_ref().is_some_and(|e| e.parts.len() > 1) => self.act(Do::RemovePart),
                 VK_DELETE => self.act(Do::Delete),
+                VIRTUAL_KEY(0x53) => self.act(Do::Split),
                 VK_F2 => self.act(Do::Rename),
                 VIRTUAL_KEY(0x43) if ctrl => self.copy(),
                 VK_LEFT | VK_RIGHT | VIRTUAL_KEY(0x49) | VIRTUAL_KEY(0x4f) => {
                     if let Some(e) = &mut self.edit {
                         match vk {
-                            VIRTUAL_KEY(0x49) => e.start = e.at.min(e.end - 0.5).max(0.0),
-                            VIRTUAL_KEY(0x4f) => e.end = e.at.max(e.start + 0.5).min(e.clip.secs),
+                            VIRTUAL_KEY(0x49) => {
+                                e.set_start(e.part, e.at);
+                            }
+                            VIRTUAL_KEY(0x4f) => {
+                                e.set_end(e.part, e.at);
+                            }
                             _ => {
                                 e.at = (e.at + if vk == VK_LEFT { -nudge } else { nudge }).clamp(0.0, e.clip.secs);
                                 if let Some(p) = &e.player {
@@ -1446,7 +917,7 @@ impl Ui {
             self.redraw();
             return true;
         }
-        let page = self.size().1 - TOP - 60.0;
+        let page = self.port.h - 60.0;
         match vk {
             VK_ESCAPE if self.view != View::Clips => self.go(View::Clips),
             VK_NEXT => self.scroll += page,
@@ -1479,8 +950,8 @@ impl Ui {
                 News::Library(v) => {
                     self.clips = v;
                     self.loaded = true;
-                    if self.game.as_ref().is_some_and(|g| !self.clips.iter().any(|c| c.game == *g)) {
-                        self.game = None;
+                    if matches!(&self.show, Show::Game(g) if !self.clips.iter().any(|c| c.game == *g)) {
+                        self.show = Show::All;
                     }
                 }
                 News::Thumb(p, pic) => {
@@ -1491,6 +962,11 @@ impl Ui {
                     let b = self.d.as_ref().and_then(|d| d.bitmap(&pic));
                     if let Some(e) = self.edit.as_mut().filter(|e| e.clip.path == p) {
                         e.film[i] = b;
+                    }
+                }
+                News::Keys(p, k) => {
+                    if let Some(e) = self.edit.as_mut().filter(|e| e.clip.path == p) {
+                        e.keys = k;
                     }
                 }
                 News::Job(r) => {
@@ -1523,16 +999,7 @@ impl Ui {
         }
         let mut again = self.job.is_some();
         if let Some(e) = &mut self.edit {
-            if let (Some(p), true) = (&e.player, self.drag.is_none()) {
-                if p.playing() {
-                    e.at = p.time();
-                    if e.at >= e.end {
-                        p.pause();
-                        e.at = e.end;
-                    }
-                    again = true;
-                }
-            }
+            again |= self.drag.is_none() && e.follow();
         }
         if again {
             self.redraw();
@@ -1551,31 +1018,16 @@ impl Ui {
                 e.player = None;
                 self.note = Some(("Windows couldn't play this clip.".into(), true));
             }
-            MF_MEDIA_ENGINE_EVENT_ENDED => e.at = e.end,
+            MF_MEDIA_ENGINE_EVENT_ENDED => e.at = e.parts.last().map_or(0.0, |p| p.1),
             _ => {}
         }
         self.redraw();
     }
 }
 
-fn is_trimmed(e: &Edit) -> bool {
-    e.start > 0.05 || e.end < e.clip.secs - 0.05
-}
-
-/// What to call a clip: its own name, or the time for one that hasn't been named.
+/// What to call a clip in the library.
 fn title(c: &Clip) -> String {
-    let t = c.name.strip_prefix(&c.game).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&c.name);
-    // "2026-12-24 13-45-10", as the recorder writes it.
-    let shape: String = t.chars().take(19).map(|c| if c.is_ascii_digit() { '0' } else { c }).collect();
-    if shape == "0000-00-00 00-00-00" {
-        // A highlight says what it was: "2026-12-24 13-45-10 Quadra kill".
-        match t[19..].trim() {
-            s if s.starts_with(|c: char| c.is_alphabetic() && c.is_uppercase()) || s.starts_with(|c: char| c.is_ascii_digit()) => s.into(),
-            s => format!("Clip at {} {s}", t[11..16].replace('-', ":")).trim_end().into(),
-        }
-    } else {
-        t.into()
-    }
+    c.named.title()
 }
 
 unsafe extern "system" fn screen_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -1618,7 +1070,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             WM_GETMINMAXINFO => {
                 let k = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
                 let m = &mut *(l.0 as *mut MINMAXINFO);
-                m.ptMinTrackSize = POINT { x: (900.0 * k) as i32, y: (600.0 * k) as i32 };
+                m.ptMinTrackSize = POINT { x: (980.0 * k) as i32, y: (640.0 * k) as i32 };
             }
             WM_DPICHANGED => {
                 with(|u| {
@@ -1632,10 +1084,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 let pick = with(|u| {
                     let (x, y) = at(u);
                     u.mouse_down(x, y);
-                    // The folder dialog runs its own message loop, so open it outside this borrow.
-                    u.hits.iter().rev().find(|(a, _)| a.has(x, y)).is_some_and(|(_, w)| *w == Do::Folder)
+                    // These dialogs run their own message loop, so open them outside this borrow.
+                    u.hits.iter().rev().find(|(a, _)| a.has(x, y)).map(|(_, w)| w.clone())
                 });
-                if pick {
+                if pick == Some(Do::PickGame) {
+                    if let Some(p) = media::pick_program(hwnd) {
+                        let exe = p.to_string_lossy().into_owned();
+                        with(|u| {
+                            u.act(Do::AddGame(recorder::program_name(&exe, ""), exe));
+                            u.redraw();
+                        });
+                    }
+                }
+                if pick == Some(Do::Folder) {
                     if let Some(p) = media::pick_folder(hwnd) {
                         with(|u| {
                             u.cfg.folder = p;

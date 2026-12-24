@@ -25,6 +25,8 @@ pub fn start() {
         feeds::disconnect_all();
     } else if let Some(i) = args.iter().position(|a| a == "--self-test") {
         selftest::run(std::path::Path::new(args.get(i + 1).map_or("", |s| s)));
+    } else if let Some(i) = args.iter().position(|a| a == "--test-capture") {
+        selftest::capture(std::path::Path::new(args.get(i + 1).map_or(".", |s| s)));
     } else {
         recorder::ensure_running();
         ui::run();

@@ -305,9 +305,21 @@ pub fn open_folder(path: &Path) {
 }
 
 pub fn pick_folder(owner: windows::Win32::Foundation::HWND) -> Option<std::path::PathBuf> {
+    pick(owner, FOS_PICKFOLDERS)
+}
+
+pub fn pick_program(owner: windows::Win32::Foundation::HWND) -> Option<std::path::PathBuf> {
+    pick(owner, FOS_FILEMUSTEXIST)
+}
+
+fn pick(owner: windows::Win32::Foundation::HWND, how: FILEOPENDIALOGOPTIONS) -> Option<std::path::PathBuf> {
     unsafe {
         let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        d.SetOptions(d.GetOptions().ok()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+        d.SetOptions(d.GetOptions().ok()? | how | FOS_FORCEFILESYSTEM).ok()?;
+        if how == FOS_FILEMUSTEXIST {
+            let kinds = [windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC { pszName: windows::core::w!("Programs"), pszSpec: windows::core::w!("*.exe") }];
+            d.SetFileTypes(&kinds).ok()?;
+        }
         d.Show(Some(owner)).ok()?;
         let p = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
         let s = p.to_string().ok();

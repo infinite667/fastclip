@@ -15,7 +15,7 @@ fn play(rule: &Rule, game: Game, events: &[(i64, Kind, Option<u32>)], live: impl
         h.round_is(live(t));
         out.extend(h.poll(t * SEC));
         for (_, k, r) in events.iter().filter(|e| e.0 == t) {
-            out.extend(h.add(game, rule, *k, t * SEC, *r));
+            h.add(game, rule, *k, t * SEC, *r);
         }
     }
     assert!(h.needs().is_none());
@@ -41,9 +41,9 @@ fn rounds_are_kept_apart() {
 }
 
 #[test]
-fn without_rounds_overlapping_clips_join() {
-    let ev = [(100, Kill, None), (139, Kill, None), (300, Kill, None)];
-    assert_eq!(play(&rule(), Game::League, &ev, |_| None), [("2 kills".into(), 80, 159), ("Kill".into(), 280, 320)]);
+fn without_rounds_one_fight_is_one_clip() {
+    let ev = [(100, Kill, None), (119, Kill, None), (140, Kill, None), (300, Kill, None)];
+    assert_eq!(play(&rule(), Game::League, &ev, |_| None), [("2 kills".into(), 80, 139), ("Kill".into(), 120, 160), ("Kill".into(), 280, 320)]);
     let ev = [(100, Kill, None), (105, Kill, None), (105, Streak(2), None), (112, Kill, None), (112, Streak(3), None)];
     assert_eq!(play(&rule(), Game::League, &ev, |_| None), [("Triple kill".into(), 80, 132)]);
 }
@@ -55,7 +55,7 @@ fn settings_decide_what_counts() {
     assert!(play(&r, Game::League, &ev, |_| None).is_empty());
     let r = Rule { events: Assist.bit() | Death.bit(), before: 5, after: 10, ..rule() };
     assert_eq!(play(&r, Game::League, &ev, |_| None), [("Death".into(), 105, 120), ("Assist".into(), 295, 310)]);
-    assert!(play(&Rule::new(Game::League), Game::League, &ev, |_| None).is_empty());
+    assert!(play(&Rule { on: false, ..rule() }, Game::League, &ev, |_| None).is_empty());
     let mut c = fastclip::config::Config::new("/x".into());
     c.rules[1] = Rule { before: 45, least: 4, ..r };
     assert_eq!(fastclip::config::Config::parse(&c.text(), "/x".into()), c);
@@ -141,7 +141,7 @@ fn dota_multikills() {
     let label = |ts: &[i64]| play(&rule(), Game::Dota, &ev(ts), |_| None)[0].0.clone();
     assert_eq!(label(&[100, 117, 130, 140, 158]), "Rampage");
     assert_eq!(label(&[100, 110, 120, 130]), "Ultra kill");
-    assert_eq!(label(&[100, 135]), "2 kills"); // one clip, but too far apart for a double
+    assert_eq!(label(&[100, 119]), "2 kills"); // one clip, but too far apart for a double
     let mut f = DotaFeed::default();
     let j = |m: &str, k: u32| Json::parse(&format!(r#"{{"map":{{"matchid":"{m}"}},"player":{{"steamid":"1","kills":{k},"assists":0,"deaths":0}}}}"#)).unwrap();
     assert!(f.read(&j("a", 4)).is_empty());
@@ -239,7 +239,55 @@ fn closing_keeps_the_highlight() {
     let mut h = Highlights::default();
     h.round_is(Some(1));
     h.add(Game::Cs2, &rule(), Kill, 100 * SEC, Some(1));
-    assert_eq!(h.poll(130 * SEC), None); // the round isn't over
-    assert_eq!(h.take().unwrap().from, 80 * SEC);
-    assert_eq!(h.take(), None);
+    assert!(h.poll(130 * SEC).is_empty()); // the round isn't over
+    assert_eq!(h.take()[0].from, 80 * SEC);
+    assert!(h.take().is_empty());
+}
+
+/// A real practice-tool session: 90 seconds of fighting used to pull in five minutes of kills.
+#[test]
+fn a_kill_every_half_minute_is_not_one_long_clip() {
+    let s = |m: i64, s: i64| m * 60 + s;
+    let mut ev = Vec::new();
+    let mut kill = |t: i64, streak: u32| {
+        ev.push((t, Kill, None));
+        if streak > 1 {
+            ev.push((t, Streak(streak), None));
+        }
+    };
+    for (m, sec, n) in [
+        (0, 37, 1), (0, 50, 1), (1, 0, 1), (1, 4, 2), (1, 13, 3), (1, 21, 4), (1, 28, 5), (2, 10, 1), (2, 50, 1), (3, 12, 1), (3, 18, 2),
+        (3, 27, 3), (3, 38, 1), (3, 44, 2), (3, 52, 3), (4, 7, 1), (4, 14, 2), (4, 20, 3), (4, 37, 1), (5, 8, 1), (5, 15, 2), (5, 18, 3),
+        (5, 22, 4), (5, 30, 5), (6, 4, 1), (6, 23, 1), (6, 53, 1), (6, 59, 2), (7, 10, 1), (7, 15, 2),
+    ] {
+        kill(s(m, sec), n);
+    }
+    let v = play(&rule(), Game::League, &ev, |_| None);
+    assert_eq!(v[0], ("Penta kill".into(), 17, 108));
+    assert!(v.iter().all(|(_, a, b)| b - a <= 130), "{v:?}");
+    let pentas: Vec<_> = v.iter().filter(|c| c.0 == "Penta kill").collect();
+    assert_eq!(pentas[1], &("Penta kill".into(), s(5, 8) - 20, s(5, 30) + 20));
+    assert_eq!(v.len(), 7, "{v:?}");
+}
+
+#[test]
+fn a_late_fifth_kill_still_counts() {
+    let mut ev = Vec::new();
+    for (t, n) in [(100, 1), (108, 2), (116, 3), (124, 4), (152, 5), (158, 5), (175, 1)] {
+        ev.extend([(t, Kill, None), (t, Streak(n), None)]);
+    }
+    assert_eq!(play(&rule(), Game::League, &ev, |_| None), [("Penta kill".into(), 80, 178), ("Kill".into(), 155, 195)]);
+}
+
+#[test]
+fn clips_say_what_was_played() {
+    let players = Json::parse(r#"[{"championName":"Lux","summonerName":"Bo"},{"championName":"Kai'Sa","riotId":"Alex#EUW","summonerName":"Alex"}]"#).unwrap();
+    let s = league_scene("SWIFTPLAY", &players, "Alex#EUW");
+    assert_eq!(s.tell("Penta kill"), "Swiftplay, Kai'Sa, Penta kill");
+    assert_eq!(league_scene("PRACTICETOOL", &Json::Null, "x").tell("Kill"), "Practice Tool, Kill");
+    let j = Json::parse(r#"{"map":{"mode":"scrimcomp2v2","name":"de_dust2"}}"#).unwrap();
+    assert_eq!(cs2_scene(&j).unwrap().tell("Ace"), "Wingman, Dust2, Ace");
+    assert_eq!(cs2_scene(&gs("live", 0, 0, 0, "1")), None); // this one has no map name
+    let j = Json::parse(r#"{"map":{"matchid":"7"},"hero":{"name":"npc_dota_hero_crystal_maiden"}}"#).unwrap();
+    assert_eq!(dota_scene(&j).unwrap().who, "Crystal Maiden");
 }

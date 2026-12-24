@@ -3,6 +3,7 @@
 use super::media;
 use super::player::{Player, PLAYER_EVENT};
 use super::util;
+use super::video;
 use std::fmt::Write;
 use std::path::Path;
 use std::sync::atomic::AtomicU32;
@@ -93,5 +94,134 @@ fn playback(path: &Path) -> Result<String, String> {
         drop(p);
         let _ = DestroyWindow(hwnd);
         result
+    }
+}
+
+/// `fastclip.exe --test-capture folder`: records a small moving picture in the corner of the screen,
+/// first calm and then busy. Writes how large that gets and what it costs to capture.txt, and what
+/// the corner looks like to corner.bmp. Runs next to a FastClip that is already recording.
+pub fn capture(dir: &Path) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    static DONE: AtomicBool = AtomicBool::new(false);
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    /// What drawing the test picture itself takes, in microseconds.
+    static DRAWN: AtomicU64 = AtomicU64::new(0);
+    let _ = std::fs::create_dir_all(dir);
+    let corner = std::thread::spawn(|| moving_corner(&DONE, &BUSY, &DRAWN));
+    std::thread::sleep(Duration::from_millis(500));
+    media::start();
+    let mut out = String::new();
+    let (small, high) = (0, 2);
+    for (quality, best, watermark) in [(small, 1, true), (high, 1, true), (high, 1, false), (small, 2, true), (high, 2, true), (high, 3, true)] {
+        video::BEST.store(best, Relaxed);
+        BUSY.store(false, Relaxed);
+        let cfg = fastclip::config::Config { quality, watermark, ..util::load_config() };
+        let file = dir.join("test.mp4");
+        let (cpu, drawn, t) = (cpu_time(), DRAWN.load(Relaxed), Instant::now());
+        let busy = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(4));
+            BUSY.store(true, Relaxed);
+        });
+        let r = super::recorder::try_out(cfg, &file, 8).and_then(|_| {
+            let used = cpu_time() - cpu - (DRAWN.load(Relaxed) - drawn) as f64 / 1e6;
+            let core = used / t.elapsed().as_secs_f64() * 100.0;
+            let m = fastclip::mp4::read(&file).map_err(|e| e.to_string())?;
+            let v = m.tracks.iter().find(|t| t.video).unwrap();
+            // Megabits in each second.
+            let (mut secs, mut at) = (vec![0.0], 0);
+            for s in &v.samples {
+                let i = (at / v.timescale as u64) as usize;
+                secs.resize(secs.len().max(i + 1), 0.0);
+                secs[i] += s.len as f64 * 8.0 / 1e6;
+                at += s.dur as u64;
+            }
+            let secs: Vec<String> = secs.iter().map(|m| format!("{m:.1}")).collect();
+            Ok(format!("{} Mbps, {} frames, {core:.1}% of a core", secs.join(" "), v.samples.len()))
+        });
+        let _ = busy.join();
+        let _ = writeln!(out, "quality {quality}, way {best}, mark {watermark}: {}", r.unwrap_or_else(|e| format!("FAIL {e}")));
+        if quality == high && best == 1 && watermark {
+            let len = fastclip::mp4::duration(&file).unwrap_or(1.0);
+            let r = media::film_strip(&file, len, 1, 1080, |_, p| {
+                let _ = std::fs::write(dir.join("corner.bmp"), bmp(&p, 480, 270));
+                false
+            });
+            if let Err(e) = r {
+                let _ = writeln!(out, "no picture: {e}");
+            }
+        }
+        let _ = std::fs::remove_file(&file);
+    }
+    DONE.store(true, Relaxed);
+    let _ = corner.join();
+    let _ = std::fs::write(dir.join("capture.txt"), out);
+}
+
+fn cpu_time() -> f64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::*;
+    let mut t = [FILETIME::default(); 4];
+    let [a, b, k, u] = &mut t;
+    unsafe {
+        let _ = GetProcessTimes(GetCurrentProcess(), a, b, k, u);
+    }
+    let secs = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 1e7;
+    secs(t[2]) + secs(t[3])
+}
+
+/// The bottom left `w` by `h` pixels, as a picture file.
+fn bmp(p: &media::Picture, w: u32, h: u32) -> Vec<u8> {
+    let (w, h) = (w.min(p.w), h.min(p.h));
+    let mut v = b"BM".to_vec();
+    for n in [54 + w * h * 4, 0, 54, 40, w, h, 1 | 32 << 16, 0, w * h * 4, 0, 0, 0, 0] {
+        v.extend(n.to_le_bytes());
+    }
+    for y in 0..h {
+        let at = ((p.h - 1 - y) * p.w * 4) as usize;
+        v.extend(&p.px[at..at + w as usize * 4]);
+    }
+    v
+}
+
+/// A window over the bottom left corner, so that nothing private is in the test. It shows blocks
+/// that drift, and adds noise when it is to be busy.
+fn moving_corner(done: &std::sync::atomic::AtomicBool, busy: &std::sync::atomic::AtomicBool, drawn: &std::sync::atomic::AtomicU64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Gdi::*;
+    unsafe {
+        let bottom = GetSystemMetrics(SM_CYSCREEN);
+        let (w, h) = (480usize, 270usize);
+        let ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        let Ok(hwnd) = CreateWindowExW(ex, w!("STATIC"), None, WS_POPUP | WS_VISIBLE, 0, bottom - h as i32, w as i32, h as i32, None, None, None, None) else { return };
+        let mut bi = BITMAPINFO::default();
+        bi.bmiHeader = BITMAPINFOHEADER { biSize: 40, biWidth: w as i32, biHeight: -(h as i32), biPlanes: 1, biBitCount: 32, ..Default::default() };
+        let mut px = vec![0u32; w * h];
+        let (mut n, mut seed) = (0usize, 1u32);
+        while !done.load(Relaxed) {
+            let t = Instant::now();
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&m);
+            }
+            let noise = busy.load(Relaxed);
+            for y in 0..h {
+                for x in 0..w {
+                    let c = (((x + n) / 30 * 37 + y / 30 * 53) % 200 + 20) as u32;
+                    let mut v = c << 16 | (220 - c) << 8 | (c * 7 % 256);
+                    if noise {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        v = v & 0xf0f0f0 | (seed >> 27) * 0x010101 & 0x0f0f0f;
+                    }
+                    px[y * w + x] = v;
+                }
+            }
+            let dc = GetDC(Some(hwnd));
+            SetDIBitsToDevice(dc, 0, 0, w as u32, h as u32, 0, 0, 0, h as u32, px.as_ptr() as _, &bi, DIB_RGB_COLORS);
+            ReleaseDC(Some(hwnd), dc);
+            n += 2;
+            drawn.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let _ = DestroyWindow(hwnd);
     }
 }

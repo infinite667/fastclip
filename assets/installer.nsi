@@ -2,7 +2,7 @@
 Target amd64-unicode
 !include MUI2.nsh
 !ifndef VERSION
-  !define VERSION 0.3.0
+  !define VERSION 0.4.0
 !endif
 Name "FastClip"
 OutFile "..\dist\FastClip Setup.exe"

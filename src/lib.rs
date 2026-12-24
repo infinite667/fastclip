@@ -5,4 +5,6 @@ pub mod highlights;
 pub mod json;
 pub mod matches;
 pub mod mp4;
+pub mod names;
+pub mod rate;
 pub mod ring;

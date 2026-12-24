@@ -95,6 +95,19 @@ fn saves_and_trims_real_media() {
         let again = d.join("again.mp4");
         mp4::trim(&cut, &again, 1.0, 2.0).unwrap();
         assert_eq!(frame(&again, "0"), frame(&clip, "3.5"));
+
+        // Three parts in one: each starts at its nearest keyframe, and sound keeps up.
+        let keys = mp4::keyframes(&clip).unwrap();
+        assert!(keys.len() >= 8 && keys[0] == 0.0 && (keys[3] - 3.0).abs() < 0.01, "{keys:?}");
+        let joined = d.join("joined.mp4");
+        mp4::join(&clip, &joined, &[(1.1, 2.0), (3.9, 4.5), (6.0, 7.75)]).unwrap();
+        decodes(&joined);
+        assert!((probe(&joined, "v:duration") - 3.25).abs() < 0.02, "{}", probe(&joined, "v:duration"));
+        assert!((probe(&joined, "a:duration") - 3.25).abs() < 0.03, "{}", probe(&joined, "a:duration"));
+        for (at, was) in [("0", "1"), ("1", "4"), ("1.5", "6"), ("3", "7.5")] {
+            assert_eq!(frame(&joined, at), frame(&clip, was), "{at}");
+        }
+        assert!(mp4::join(&clip, &joined, &[(50.0, 60.0)]).is_err());
         std::fs::remove_dir_all(d).unwrap();
     }
 }
@@ -198,15 +211,68 @@ fn only_surplus_matches_are_deleted() {
         std::fs::write(d.join(game).join(name), "x").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(15));
     };
-    put("Dota 2", "Dota 2 2026-12-24 10-00-00 Full match.mp4");
+    put("Dota 2", "Dota 2 2026-12-24 10-00-00 Axe, Full match.mp4");
     put("VALORANT", "VALORANT 2026-12-24 11-00-00 Full match (2).mp4");
     put("VALORANT", "My best Full match.mp4");
     put("VALORANT", "VALORANT 2026-12-24 11-00-00 Full match cut.mp4");
     put("VALORANT", "VALORANT 2026-12-24 11-30-00 Ace.mp4");
+    put("VALORANT", "VALORANT 2026-12-24 11-40-00 Ranked, Jett, Not a full match.mp4");
     put("VALORANT", "VALORANT 2026-12-24 12-00-00 Full match.mp4");
     let old = |n| fastclip::matches::surplus(&d, n).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
-    assert_eq!(old(1), ["VALORANT 2026-12-24 11-00-00 Full match (2).mp4", "Dota 2 2026-12-24 10-00-00 Full match.mp4"]);
-    assert_eq!(old(2), ["Dota 2 2026-12-24 10-00-00 Full match.mp4"]);
+    assert_eq!(old(1), ["VALORANT 2026-12-24 11-00-00 Full match (2).mp4", "Dota 2 2026-12-24 10-00-00 Axe, Full match.mp4"]);
+    assert_eq!(old(2), ["Dota 2 2026-12-24 10-00-00 Axe, Full match.mp4"]);
     assert!(old(3).is_empty() && old(fastclip::matches::ALL).is_empty());
     std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn names_read_back() {
+    let game = "League of Legends";
+    let n = fastclip::names::read("League of Legends 2026-12-24 15-21-08 Swiftplay, Kai'Sa, Penta kill", game);
+    assert_eq!((n.mode.as_str(), n.who.as_str(), n.what.as_str(), n.stamp.as_str()), ("Swiftplay", "Kai'Sa", "Penta kill", "2026-12-24 15-21-08"));
+    assert_eq!(n.title(), "Penta kill, Kai'Sa");
+    let title = |s: &str| fastclip::names::read(s, game).title();
+    assert_eq!(title("League of Legends 2026-12-24 15-21-08 Penta kill"), "Penta kill");
+    assert_eq!(title("League of Legends 2026-12-24 15-21-08"), "Clip");
+    assert_eq!(title("League of Legends 2026-12-24 15-21-08 (2)"), "Clip (2)");
+    assert_eq!(title("My best game, ever"), "My best game, ever");
+    assert_eq!(title("League of Legends"), "League of Legends");
+    assert_eq!(title("árvíztűrő tükörfúrógép"), "árvíztűrő tükörfúrógép");
+}
+
+#[test]
+fn games_keep_their_own_settings() {
+    let mut c = config::Config::new("/x".into());
+    c.choose(config::Choice { exe: "C:\\Java\\javaw.exe".into(), seconds: 90, ..config::Choice::new("Mine|craft = fun") });
+    c.choose(config::Choice { matches: false, ..config::Choice::new("VALORANT") });
+    let mut d = config::Config::parse(&c.text(), "/x".into());
+    assert_eq!(d, c);
+    assert_eq!((d.seconds_for("Mine|craft = fun"), d.seconds_for("VALORANT"), d.hold_seconds()), (90, 30, 90));
+    d.choose(config::Choice::new("VALORANT"));
+    assert_eq!(d.games.len(), 1);
+    // Smaller pictures need less, though not in proportion.
+    assert_eq!(d.ceiling(1920, 1080), 16_000_000);
+    assert!((8_000_000..10_000_000).contains(&d.ceiling(1280, 720)));
+}
+
+#[test]
+fn busy_scenes_stay_below_the_ceiling() {
+    let mut r = fastclip::rate::Rate::new(25, 16_000_000);
+    let (mut qp, mut t) = (25u32, 0);
+    // How large a second gets at a setting: six steps halve it.
+    let mut play = |secs: i64, mbps: f64, listens: bool| {
+        let mut last = 0.0;
+        for _ in 0..secs * 60 {
+            let rate = mbps * if listens { 2f64.powf((25.0 - qp as f64) / 6.0) } else { 1.0 };
+            last = rate;
+            t += SEC / 60;
+            qp = r.add(t, (rate * 1e6 / 8.0 / 60.0) as usize).unwrap_or(qp);
+        }
+        (qp, last, r.broken())
+    };
+    assert_eq!(play(20, 6.0, true), (25, 6.0, false)); // calm: full quality, small size
+    let (q, rate, _) = play(10, 40.0, true);
+    assert!(q > 25 && rate <= 16.0, "{q} {rate}");
+    assert_eq!(play(20, 6.0, true).0, 25); // and back
+    assert!(play(20, 60.0, false).2); // an encoder that doesn't listen
 }

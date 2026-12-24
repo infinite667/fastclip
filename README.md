@@ -1,18 +1,20 @@
 # FastClip
 
-**[Download FastClip 0.3.0 for Windows](https://github.com/infinite667/fastclip/raw/main/download/FastClip-Setup.exe)**
+**[Download FastClip 0.4.0 for Windows](https://github.com/infinite667/fastclip/raw/main/download/FastClip-Setup.exe)**
 
 A free, lightweight clip recorder for Windows 10 and 11, written in Rust. It holds the last moments of your screen and sound, and keeps them when you press a key or when something happens in your game.
 
-![The Highlights tab](docs/highlights.png)
+![The settings of one game](docs/settings.png)
 
 ## What it does
 
 - **Instant replay.** Alt+F8 saves the last 30 seconds, or any length from 5 seconds to 4 hours. It works in games and on the desktop.
-- **Automatic highlights.** Plays close together become one clip, from before the first to after the last. Each game has its own events and times.
-- **Whole matches.** Records each game from start to finish next to the clips, and keeps the newest 3, 10 or all of them.
-- **Clips sorted by game** in `Videos\FastClip`, with a small editor to trim them and shrink them for sharing.
-- **Light.** One program of under 1 MB that records on the graphics card's own video encoder. In a desktop test at 1080p60 it used about 27 MB of memory and 8% of one processor core.
+- **Automatic highlights.** Plays that follow each other become one clip, from before the first to after the last. Each game has its own events and times.
+- **Full matches.** Records each game from start to finish next to the clips, and keeps the newest 3, 10 or all of them.
+- **Names that tell.** "Penta kill, Ahri", with the mode and the time, sorted by game in `Videos\FastClip`.
+- **Editor.** Cut out several parts and save them as one clip or as separate ones, or shrink a clip to fit a chat.
+- **Every game.** Finds games from Steam, Epic, Xbox, Riot and others. Add any program it misses.
+- **Light.** One program of about 1 MB that records on the graphics card's own video encoder, at an even quality so that calm scenes stay small.
 
 ## Automatic highlights
 
@@ -23,9 +25,9 @@ A free, lightweight clip recorder for Windows 10 and 11, written in Rust. It hol
 | Rocket League | Goals, assists, saves, demos | Stats API |
 | Dota 2 | Kills, assists, deaths | Game State Integration (add `-gamestateintegration` to the launch options) |
 
-These are the games' own local interfaces. FastClip doesn't read game memory or change game code. Highlights are off until you switch them on. For any other game, use the hotkey.
+These are the games' own local interfaces. FastClip doesn't read game memory or change game code. Highlights are on for Counter-Strike 2 and League of Legends, and one switch away for the others. For any other game, use the hotkey.
 
-This is an early version: highlights have been tested with simulated game data, and whole-match recording with test footage. Neither has been through many real matches yet. The installer isn't signed, so Windows may warn about an unknown publisher.
+This is an early version: highlights have been tested in one real League practice session, and with simulated data for the other games. The installer isn't signed, so Windows may warn about an unknown publisher.
 
 ## Building
 

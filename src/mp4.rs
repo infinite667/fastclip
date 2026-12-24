@@ -529,3 +529,86 @@ pub fn trim(src: &Path, dst: &Path, from: f64, to: f64) -> io::Result<()> {
         Ok(())
     })
 }
+
+/// Where a cut can begin without re-encoding, in seconds.
+pub fn keyframes(path: &Path) -> io::Result<Vec<f64>> {
+    let movie = read(path)?;
+    let v = movie.tracks.iter().find(|t| t.video).unwrap();
+    let mut at = 0i64;
+    let mut out = Vec::new();
+    for s in &v.samples {
+        if s.key {
+            out.push(((at + s.cts as i64 - v.edit_start as i64) as f64 / v.timescale as f64).max(0.0));
+        }
+        at += s.dur as i64;
+    }
+    Ok(out)
+}
+
+/// Puts several parts of a clip one after the other. No re-encoding: each part begins at the
+/// keyframe nearest to where it was asked to.
+pub fn join(src: &Path, dst: &Path, parts: &[(f64, f64)]) -> io::Result<()> {
+    let movie = read(src)?;
+    let mut tracks: Vec<Track> = movie.tracks.iter().map(|t| Track { samples: Vec::new(), edit_start: 0, edit_dur: 0, ..t.clone() }).collect();
+    // The picture goes first, since it decides where each part really begins and ends.
+    let vi = movie.tracks.iter().position(|t| t.video).unwrap();
+    let v = &movie.tracks[vi];
+    let vs = v.timescale as f64;
+    let mut spans = Vec::new(); // (from, to) in seconds of the source
+    for (from, to) in parts {
+        let mut at = 0i64;
+        let mut times = Vec::with_capacity(v.samples.len());
+        for s in &v.samples {
+            times.push((at - v.edit_start as i64) as f64 / vs);
+            at += s.dur as i64;
+        }
+        if *from >= (at - v.edit_start as i64) as f64 / vs {
+            continue;
+        }
+        let near = |i: &usize| (times[*i] - from).abs();
+        let first = (0..v.samples.len()).filter(|i| v.samples[*i].key).min_by(|a, b| near(a).total_cmp(&near(b)));
+        let Some(first) = first else { continue };
+        let last = first + times[first..].iter().take_while(|t| **t < to - 0.001).count();
+        if last == first {
+            continue;
+        }
+        let kept = &v.samples[first..last];
+        tracks[vi].samples.extend(kept);
+        spans.push((times[first], times[first] + kept.iter().map(|s| s.dur as f64).sum::<f64>() / vs));
+    }
+    if spans.is_empty() {
+        return Err(bad("nothing in that range"));
+    }
+    for (i, t) in movie.tracks.iter().enumerate().filter(|(i, _)| *i != vi) {
+        let ts = t.timescale as f64;
+        let (mut want, mut have) = (0.0, 0.0); // seconds of picture and of this track so far
+        for (from, to) in &spans {
+            // Sound comes in small blocks. What one part is over or short, the next makes up for.
+            let begin = from + have - want;
+            want += to - from;
+            let mut at = 0u64;
+            for s in &t.samples {
+                let time = (at as f64 - t.edit_start as f64) / ts;
+                let half = s.dur as f64 / ts / 2.0;
+                if time + half > begin && have + half <= want {
+                    tracks[i].samples.push(*s);
+                    have += half * 2.0;
+                }
+                at += s.dur as u64;
+            }
+        }
+    }
+    tracks.retain(|t| !t.samples.is_empty());
+    for t in &mut tracks {
+        t.edit_dur = t.samples.iter().map(|s| s.dur as u64).sum();
+    }
+    let mut f = File::open(src)?;
+    write_file(dst, &tracks, |t, i, out| {
+        let s = tracks[t].samples[i];
+        f.seek(SeekFrom::Start(s.src))?;
+        if (&f).take(s.len as u64).read_to_end(out)? != s.len as usize {
+            return Err(bad("file is cut short"));
+        }
+        Ok(())
+    })
+}

@@ -2,7 +2,7 @@
 //!
 //! Events that belong together become one highlight: from `before` seconds ahead of the first to
 //! `after` seconds past the last. In games with rounds, everything in one round belongs together.
-//! Elsewhere, events do when their clips would overlap anyway.
+//! Elsewhere, events do while they follow each other closely, as they would in one fight.
 use crate::json::Json;
 use crate::ring::SEC;
 
@@ -101,7 +101,9 @@ impl Rule {
     pub fn new(game: Game) -> Rule {
         // A goal is followed by its own replay, so less is needed around it.
         let (before, after) = if game == Game::RocketLeague { (10, 5) } else { (20, 20) };
-        Rule { on: false, events: game.main().bit(), least: 1, before, after }
+        // The other two need more than a file of FastClip's own to work, so they ask first.
+        let on = matches!(game, Game::Cs2 | Game::League);
+        Rule { on, events: game.main().bit(), least: 1, before, after }
     }
     pub fn text(&self) -> String {
         let ev: Vec<&str> = KEYS.iter().enumerate().filter(|(i, _)| self.events >> i & 1 == 1).map(|(_, k)| *k).collect();
@@ -150,7 +152,14 @@ pub struct Highlight {
     pub to: i64,
 }
 
-const LONGEST: i64 = 600 * SEC;
+/// Events further apart than this are separate plays.
+const TOGETHER: i64 = 20 * SEC;
+/// League allows this long between the fourth kill of a multikill and the fifth.
+const LAST_KILL: i64 = 30 * SEC;
+/// After a penta kill the story is told, so only what follows at once still belongs to it.
+const ENCORE: i64 = 10 * SEC;
+/// The most that one clip covers between its first event and its last.
+const LONGEST: i64 = 90 * SEC;
 /// Dota 2 counts kills this close together as one multikill.
 const DOTA_CHAIN: i64 = 18 * SEC;
 
@@ -159,8 +168,17 @@ impl Group {
         Group { game, rule: rule.clone(), round, first: t, last: t, count: [0; KEYS.len()], streak: 0, chain: 0, last_kill: i64::MIN / 2, objective: None }
     }
 
-    fn reach(&self) -> i64 {
-        (self.rule.before + self.rule.after) as i64 * SEC
+    /// How long after the last event another one still joins this group.
+    fn gap(&self) -> i64 {
+        match (self.game, self.streak) {
+            (_, 5..) => ENCORE,
+            (Game::League, 4) => LAST_KILL,
+            _ => TOGETHER,
+        }
+    }
+
+    fn fits(&self, t: i64) -> bool {
+        t - self.last <= self.gap() && (t - self.first <= LONGEST || self.streak == 4)
     }
 
     fn finish(self) -> Option<Highlight> {
@@ -216,31 +234,34 @@ impl Group {
 #[derive(Default)]
 pub struct Highlights {
     group: Option<Group>,
+    /// Complete, but the time after the last event has yet to pass.
+    ending: Vec<Highlight>,
     /// The round being played, for games that have them.
     live: Option<u32>,
 }
 
 impl Highlights {
-    /// Adds an event at clock time `t`. Returns the previous highlight if this one starts another.
-    pub fn add(&mut self, game: Game, rule: &Rule, kind: Kind, t: i64, round: Option<u32>) -> Option<Highlight> {
+    /// Adds an event at clock time `t`.
+    pub fn add(&mut self, game: Game, rule: &Rule, kind: Kind, t: i64, round: Option<u32>) {
         if let Kind::Streak(n) = kind {
             if let Some(g) = self.group.as_mut().filter(|g| g.game == game && g.count[0] > 0) {
                 g.streak = g.streak.max(n);
             }
-            return None;
+            return;
         }
         if !rule.on || !rule.has(kind) {
-            return None;
+            return;
         }
         let joins = self.group.as_ref().is_some_and(|g| {
             g.game == game
-                && t - g.first < LONGEST
                 && match (g.round, round) {
                     (Some(a), Some(b)) => a == b,
-                    _ => t - g.last <= g.reach(),
+                    _ => g.fits(t),
                 }
         });
-        let done = if joins { None } else { self.group.take().and_then(Group::finish) };
+        if !joins {
+            self.ending.extend(self.group.take().and_then(Group::finish));
+        }
         let g = self.group.get_or_insert_with(|| Group::new(game, rule, round, t));
         g.first = g.first.min(t);
         g.last = g.last.max(t);
@@ -256,35 +277,137 @@ impl Highlights {
                 g.objective = Some(name);
             }
         }
-        done
     }
 
     pub fn round_is(&mut self, live: Option<u32>) {
         self.live = live;
     }
 
-    /// Call regularly: hands over the highlight once nothing more can join it.
-    pub fn poll(&mut self, now: i64) -> Option<Highlight> {
-        let g = self.group.as_ref()?;
-        let quiet = now - g.last;
-        let shown = quiet >= g.rule.after as i64 * SEC;
-        let over = match g.round {
+    /// Call regularly: hands over each highlight once nothing more can join it.
+    pub fn poll(&mut self, now: i64) -> Vec<Highlight> {
+        let over = self.group.as_ref().is_some_and(|g| match g.round {
             // The feed stops if the game is closed mid-round, hence the limit.
-            Some(r) => self.live != Some(r) || quiet > 180 * SEC,
-            None => quiet > g.reach(),
-        };
-        if shown && (over || now - g.first > LONGEST) { self.group.take()?.finish() } else { None }
+            Some(r) => self.live != Some(r) || now - g.last > 180 * SEC,
+            None => now - g.last > g.gap(),
+        });
+        if over {
+            self.ending.extend(self.group.take().and_then(Group::finish));
+        }
+        let (done, wait) = self.ending.drain(..).partition(|h| now >= h.to);
+        self.ending = wait;
+        done
     }
 
     /// Hands over whatever there is, for when FastClip closes.
-    pub fn take(&mut self) -> Option<Highlight> {
-        self.group.take()?.finish()
+    pub fn take(&mut self) -> Vec<Highlight> {
+        let mut v = std::mem::take(&mut self.ending);
+        v.extend(self.group.take().and_then(Group::finish));
+        v
     }
 
     /// The oldest footage still needed.
     pub fn needs(&self) -> Option<i64> {
-        self.group.as_ref().map(|g| g.first - g.rule.before as i64 * SEC)
+        let growing = self.group.as_ref().map(|g| g.first - g.rule.before as i64 * SEC);
+        self.ending.iter().map(|h| h.from).chain(growing).min()
     }
+}
+
+/// What is being played, for a clip's name.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Scene {
+    /// "Swiftplay", "Competitive", "2v2".
+    pub mode: String,
+    /// The champion, hero or map.
+    pub who: String,
+}
+
+impl Scene {
+    /// "Swiftplay, Ahri, Penta kill": each part that is known, for the file's name.
+    pub fn tell(&self, what: &str) -> String {
+        // Commas separate the parts, so none may hold one.
+        let plain = |s: &str| s.replace(',', "").trim().to_string();
+        [plain(&self.mode), plain(&self.who), what.to_string()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// "npc_dota_hero_crystal_maiden" and "de_dust2" to "Crystal Maiden" and "Dust2".
+fn words(s: &str) -> String {
+    let cap = |w: &str| w.chars().take(1).flat_map(char::to_uppercase).chain(w.chars().skip(1)).collect::<String>();
+    s.split('_').filter(|w| !w.is_empty()).map(cap).collect::<Vec<_>>().join(" ")
+}
+
+/// Names a match of Counter-Strike 2, or `None` in the menus.
+pub fn cs2_scene(j: &Json) -> Option<Scene> {
+    let map = j.str("map.name")?;
+    let mode = match j.str("map.mode").unwrap_or("") {
+        "scrimcomp2v2" => "Wingman".into(),
+        "gungameprogressive" => "Arms Race".into(),
+        "gungametrbomb" => "Demolition".into(),
+        m => words(m),
+    };
+    // Workshop maps come with their folders.
+    let map = map.rsplit('/').next().unwrap_or(map);
+    let map = ["de_", "cs_", "ar_", "dz_", "gd_"].iter().find_map(|p| map.strip_prefix(p)).unwrap_or(map);
+    Some(Scene { mode, who: words(map) })
+}
+
+/// Names a match of Dota 2, or `None` in the menus. The game doesn't tell its mode.
+pub fn dota_scene(j: &Json) -> Option<Scene> {
+    j.str("map.matchid").or(j.str("map.name"))?;
+    let hero = j.str("hero.name").and_then(|h| h.strip_prefix("npc_dota_hero_")).unwrap_or("");
+    let who = match hero {
+        // Those whose old names stuck in the files.
+        "nevermore" => "Shadow Fiend".into(),
+        "zuus" => "Zeus".into(),
+        "windrunner" => "Windranger".into(),
+        "obsidian_destroyer" => "Outworld Destroyer".into(),
+        "skeleton_king" => "Wraith King".into(),
+        "rattletrap" => "Clockwerk".into(),
+        "furion" => "Nature's Prophet".into(),
+        "doom_bringer" => "Doom".into(),
+        "wisp" => "Io".into(),
+        "shredder" => "Timbersaw".into(),
+        "magnataur" => "Magnus".into(),
+        "treant" => "Treant Protector".into(),
+        "centaur" => "Centaur Warrunner".into(),
+        "abyssal_underlord" => "Underlord".into(),
+        "necrolyte" => "Necrophos".into(),
+        "queenofpain" => "Queen of Pain".into(),
+        "antimage" => "Anti-Mage".into(),
+        "vengefulspirit" => "Vengeful Spirit".into(),
+        "life_stealer" => "Lifestealer".into(),
+        h => words(h),
+    };
+    Some(Scene { mode: String::new(), who })
+}
+
+/// Names a match of League from its Live Client Data. That doesn't tell ranked, draft and normal
+/// games apart: they all are "CLASSIC".
+pub fn league_scene(mode: &str, players: &Json, me: &str) -> Scene {
+    let mode = match mode {
+        "CLASSIC" => "Summoner's Rift".into(),
+        "PRACTICETOOL" => "Practice Tool".into(),
+        "ARAM" => "ARAM".into(),
+        "KIWI" => "ARAM Mayhem".into(),
+        "CHERRY" => "Arena".into(),
+        "URF" | "ARURF" => "URF".into(),
+        "ULTBOOK" => "Ultimate Spellbook".into(),
+        "ONEFORALL" => "One for All".into(),
+        "NEXUSBLITZ" | "GAMEMODEX" => "Nexus Blitz".into(),
+        "KINGPORO" => "Poro King".into(),
+        "STRAWBERRY" => "Swarm".into(),
+        m if m.starts_with("TUTORIAL") => "Tutorial".into(),
+        m => words(&m.to_lowercase()),
+    };
+    let same = |s: Option<&str>| s.is_some_and(|s| plain(s) == plain(me));
+    let list = if let Json::List(l) = players { &l[..] } else { &[] };
+    let mine = list.iter().find(|p| ["riotId", "summonerName", "riotIdGameName"].iter().any(|k| same(p.str(k))));
+    Scene { mode, who: mine.and_then(|p| p.str("championName")).unwrap_or("").into() }
+}
+
+/// A player's name without the tag line, which only some of League's data carries.
+fn plain(s: &str) -> String {
+    s.split('#').next().unwrap_or("").trim().to_lowercase()
 }
 
 /// What a feed reported.
@@ -356,8 +479,6 @@ impl LeagueFeed {
         if top + 1.0 < self.next {
             self.next = 0.0; // a new match
         }
-        // Some events carry the tag line and some don't.
-        let plain = |s: &str| s.split('#').next().unwrap_or("").trim().to_lowercase();
         let me = plain(me);
         let is_me = |s: Option<&str>| !me.is_empty() && s.is_some_and(|s| plain(s) == me);
         let mut v = Vec::new();
@@ -475,6 +596,12 @@ impl RocketFeed {
             }
         });
         me.is_some_and(|p| Some(p.1.as_str()) == name)
+    }
+
+    /// "2v2", from who is there. The playlist comes as a number that nobody explains.
+    pub fn scene(&self) -> Scene {
+        let n = self.players.len().div_ceil(2);
+        Scene { mode: if (1..=4).contains(&n) { format!("{n}v{n}") } else { String::new() }, who: String::new() }
     }
 
     /// Returns what happened, and whether `always` changed and is worth storing.

@@ -7,11 +7,12 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 pub mod ink {
     pub const BASE: u32 = 0x141518;
     pub const DEEP: u32 = 0x0d0e0f;
+    pub const SIDE: u32 = 0x101113;
     pub const PANEL: u32 = 0x1b1c20;
     pub const RAISED: u32 = 0x26272c;
     pub const HOVER: u32 = 0x303238;
@@ -144,15 +145,14 @@ impl Draw {
     pub fn dot(&self, x: f32, y: f32, rad: f32, c: u32) {
         self.round(r(x - rad, y - rad, rad * 2.0, rad * 2.0), rad, c)
     }
-    pub fn triangle(&self, p: [(f32, f32); 3], c: u32) {
+    pub fn shape(&self, p: &[(f32, f32)], c: u32) {
         unsafe {
             let make = || -> Result<ID2D1PathGeometry> {
                 let g = self.factory.CreatePathGeometry()?;
                 let s = g.Open()?;
                 let v = |i: usize| Vector2 { X: p[i].0, Y: p[i].1 };
                 s.BeginFigure(v(0), D2D1_FIGURE_BEGIN_FILLED);
-                s.AddLine(v(1));
-                s.AddLine(v(2));
+                (1..p.len()).for_each(|i| s.AddLine(v(i)));
                 s.EndFigure(D2D1_FIGURE_END_CLOSED);
                 s.Close()?;
                 Ok(g)
@@ -161,6 +161,28 @@ impl Draw {
                 self.brush.SetColor(&color(c, 1.0));
                 self.rt.FillGeometry(&g, &self.brush, None);
             }
+        }
+    }
+
+    /// A thin line with round ends and corners, for small signs.
+    pub fn line(&self, p: &[(f32, f32)], c: u32, width: f32) {
+        unsafe {
+            self.brush.SetColor(&color(c, 1.0));
+            for w in p.windows(2) {
+                let v = |(x, y): (f32, f32)| Vector2 { X: x, Y: y };
+                self.rt.DrawLine(v(w[0]), v(w[1]), &self.brush, width, None);
+            }
+        }
+        p.iter().for_each(|(x, y)| self.dot(*x, *y, width / 2.0, c));
+    }
+
+    /// The app's mark, on its tile.
+    pub fn logo(&self, x: f32, y: f32, size: f32) {
+        let k = size / 256.0;
+        let at = |p: &[(f32, f32)]| p.iter().map(|(a, b)| (x + a * k, y + b * k)).collect::<Vec<_>>();
+        self.round(r(x, y, size, size), size * 0.23, ink::AMBER);
+        for p in [&[(77.0, 44.0), (218.0, 44.0), (207.0, 98.0), (121.0, 98.0), (98.0, 212.0), (44.0, 212.0)][..], &[(127.0, 100.0), (111.0, 186.0), (198.0, 143.0)]] {
+            self.shape(&at(p), 0x17140d);
         }
     }
 
@@ -241,6 +263,19 @@ impl Draw {
             let (w, h) = (a.w / k, a.h / k);
             let src = r((s.width - w) / 2.0, (s.height - h) / 2.0, w, h).d2d();
             self.rt.DrawBitmap(b, Some(&a.d2d()), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(&src));
+        }
+    }
+
+    /// The same with rounded corners.
+    pub fn image_round(&self, b: &ID2D1Bitmap, a: R, rad: f32) {
+        unsafe {
+            let s = b.GetSize();
+            let k = (a.w / s.width).max(a.h / s.height);
+            let Ok(brush) = self.rt.CreateBitmapBrush(b, None, None) else { return self.image(b, a) };
+            let (x, y) = (a.x + (a.w - s.width * k) / 2.0, a.y + (a.h - s.height * k) / 2.0);
+            brush.SetInterpolationMode(D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            brush.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: x, M32: y });
+            self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: a.d2d(), radiusX: rad, radiusY: rad }, &brush);
         }
     }
 
