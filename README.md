@@ -1,6 +1,6 @@
 # FastClip
 
-**[Download FastClip 0.4.0 for Windows](https://github.com/infinite667/fastclip/raw/main/download/FastClip-Setup.exe)**
+**[Download FastClip 0.5.0 for Windows](https://github.com/infinite667/fastclip/raw/main/download/FastClip-Setup.exe)**
 
 A free, lightweight clip recorder for Windows 10 and 11, written in Rust. It holds the last moments of your screen and sound, and keeps them when you press a key or when something happens in your game.
 
@@ -14,6 +14,7 @@ A free, lightweight clip recorder for Windows 10 and 11, written in Rust. It hol
 - **Names that tell.** "Penta kill, Ahri", with the mode and the time, sorted by game in `Videos\FastClip`.
 - **Editor.** Cut out several parts and save them as one clip or as separate ones, or shrink a clip to fit a chat.
 - **Every game.** Finds games from Steam, Epic, Xbox, Riot and others. Add any program it misses.
+- **Updates itself.** Says when there is a new version, and installs it when you press Update.
 - **Light.** One program of about 1 MB that records on the graphics card's own video encoder, at an even quality so that calm scenes stay small.
 
 ## Automatic highlights
@@ -36,7 +37,10 @@ On Linux, with `mingw-w64`, `nsis` and the Rust target `x86_64-pc-windows-gnu` i
 ```sh
 cargo test    # the parts that don't need Windows
 ./build.sh    # dist/fastclip.exe and the installer
+./release.sh "What's new, in one line"    # commits the installer and tells every FastClip about it
 ```
+
+FastClip reads `download/latest.txt` on the main branch to learn of a new version. The version number is in `Cargo.toml`, `assets/installer.nsi`, `assets/fastclip.rc`, `assets/fastclip.manifest` and this file.
 
 `tools/check.ps1` and `tools/check-media.ps1` try a build on a real Windows PC.
 

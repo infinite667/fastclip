@@ -276,3 +276,15 @@ fn busy_scenes_stay_below_the_ceiling() {
     assert_eq!(play(20, 6.0, true).0, 25); // and back
     assert!(play(20, 60.0, false).2); // an encoder that doesn't listen
 }
+
+#[test]
+fn new_versions_are_recognised() {
+    use fastclip::release::Release;
+    let text = format!("version=0.10.0\ncommit={}\nsha256={}\nnews=Faster = better\n", "a".repeat(40), "B".repeat(64));
+    let r = Release::parse(&text).unwrap();
+    assert!(r.is_newer_than("0.9.3") && !r.is_newer_than("0.10.0") && !r.is_newer_than("1.0"));
+    assert_eq!((r.news.as_str(), r.sha256), ("Faster = better", "b".repeat(64)));
+    for bad in ["", "404: Not Found", &text.replace("0.10.0", "0.x"), &text.replace("aaaa", "../a"), &text.replace("BB", "")] {
+        assert_eq!(Release::parse(bad), None);
+    }
+}

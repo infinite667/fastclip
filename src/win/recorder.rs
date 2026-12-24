@@ -1,4 +1,5 @@
 //! The background process: hotkeys, tray icon, and the engine that keeps the replay going.
+use super::update;
 use super::util::{self, h, log, now};
 use super::{audio, feeds, games, video};
 use fastclip::config::{self, Config};
@@ -97,12 +98,16 @@ pub fn tell(msg: u32, w: usize) {
 pub fn ask_to_quit() {
     for class in [util::UI_CLASS, util::RECORDER_CLASS] {
         // Saving a long match on the way out can take a while.
-        for _ in 0..600 {
-            let Ok(hwnd) = (unsafe { FindWindowW(class, None) }) else { break };
-            unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        unsafe {
+            let Ok(hwnd) = FindWindowW(class, None) else { continue };
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            // The window goes first, and the program once everything is saved.
+            if let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                WaitForSingleObject(p, 600_000);
+                let _ = CloseHandle(p);
             }
-            std::thread::sleep(Duration::from_millis(100));
         }
     }
 }
@@ -484,6 +489,8 @@ pub fn run() {
         SetTimer(Some(hwnd), 1, 1000, None);
         feeds::start(&shared);
         let s = shared.clone();
+        std::thread::spawn(move || watch_updates(&s));
+        let s = shared.clone();
         let engine = std::thread::Builder::new().name("engine".into()).spawn(move || engine(s)).unwrap();
 
         let mut msg = MSG::default();
@@ -497,6 +504,30 @@ pub fn run() {
         shared.stop.store(true, Relaxed);
         let _ = engine.join();
         let _ = std::fs::remove_dir_all(buffer_dir());
+    }
+}
+
+/// The new version that was found, for the tray menu.
+static NEWER: Mutex<Option<String>> = Mutex::new(None);
+
+/// Looks for a new version twice a day and says so once, but never during a match.
+fn watch_updates(s: &Shared) {
+    let told = util::data_dir().join("told.txt");
+    std::thread::sleep(Duration::from_secs(60));
+    loop {
+        if s.config().updates {
+            if let Ok(Some(r)) = update::look() {
+                *NEWER.lock().unwrap() = Some(r.version.clone());
+                if std::fs::read_to_string(&told).unwrap_or_default() != r.version {
+                    while s.ring().in_match() || s.ring().pinned().is_some() {
+                        std::thread::sleep(Duration::from_secs(60));
+                    }
+                    s.toast(&format!("FastClip {} is out", r.version), "Open FastClip to update.");
+                    let _ = std::fs::write(&told, &r.version);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(12 * 3600));
     }
 }
 
@@ -766,6 +797,9 @@ fn menu(hwnd: HWND) {
             let _ = AppendMenuW(m, MF_STRING, id, &h(s));
         };
         add(1, "Open FastClip");
+        if let Some(v) = NEWER.lock().unwrap().as_ref() {
+            add(1, &format!("Update to {v}..."));
+        }
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         add(2, &format!("Save last {}\t{}", config::clock(cfg.seconds), cfg.hk_clip));
         add(3, &format!("{} recording\t{}", if st.recording { "Stop" } else { "Start" }, cfg.hk_record));

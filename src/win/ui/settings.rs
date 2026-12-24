@@ -52,7 +52,7 @@ impl Ui {
         more.sort_by_key(|n| n.to_lowercase());
         games.extend(more.into_iter().map(|n| (n, "")));
         for (name, end) in games {
-            if y + 34.0 > side.bottom() - 116.0 {
+            if y + 34.0 > side.bottom() - 116.0 - self.update_height() {
                 break;
             }
             let p = Page::Game(name.clone());
@@ -61,6 +61,7 @@ impl Ui {
         }
         let on = self.page == Page::Add;
         self.menu_row(d, &mut y, "+  Add a game", "", on, Do::Page(Page::Add));
+        self.update_card(d, side.bottom() - 64.0);
         let mut y = side.bottom() - 52.0;
         let on = self.page == Page::General;
         self.menu_row(d, &mut y, "General", "", on, Do::Page(Page::General));
@@ -244,6 +245,24 @@ impl Ui {
             row("Only while a game is in front", "Rests the rest of the time, so your desktop isn't recorded.", Ctl::Toggle(c.games_only, Do::GamesOnly)),
             row("Hold the last moments in", "Disk keeps memory use tiny however far back you go.", Ctl::One(place, 170.0)),
             row("Clips folder", &folder, Ctl::Button("Change".into(), Do::Folder)),
+        ];
+        self.rows(d, at, v);
+        self.group_title(d, at, "Updates");
+        let busy = self.status.matched || self.status.recording;
+        let look = || Ctl::Button("Check now".into(), Do::Look);
+        let (name, about, ctl) = match &self.update {
+            Update::Out(v) if busy => (format!("FastClip {} is out", v.version), "You can update when this recording is over.".into(), look()),
+            Update::Out(v) => (format!("FastClip {} is out", v.version), v.news.clone(), Ctl::Button("Update".into(), Do::Update)),
+            Update::Coming(v, p) => (format!("Getting FastClip {}", v.version), format!("{}%", p.load(Relaxed)), look()),
+            Update::Installing => ("Installing".into(), "FastClip will reopen by itself.".into(), look()),
+            Update::Looking => (format!("FastClip {}", update::VERSION), "Looking for a new version...".into(), look()),
+            Update::Newest => (format!("FastClip {}", update::VERSION), "This is the newest version.".into(), look()),
+            Update::Failed(e) => (format!("FastClip {}", update::VERSION), e.clone(), look()),
+            Update::Unknown => (format!("FastClip {}", update::VERSION), "Updates come from FastClip's page on GitHub.".into(), look()),
+        };
+        let v = vec![
+            row(&name, &about, ctl),
+            row("Tell me about new versions", "Looks on GitHub twice a day. Nothing about you or your clips is sent.", Ctl::Toggle(c.updates, Do::TellUpdates)),
         ];
         self.rows(d, at, v);
         let engine = self.engine.trim().replace('\n', "  ·  ");

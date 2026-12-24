@@ -69,6 +69,38 @@ impl Ui {
         *y += 36.0;
     }
 
+    /// How much room the card about a new version takes.
+    pub fn update_height(&self) -> f32 {
+        if matches!(self.update, Update::Out(_) | Update::Coming(..) | Update::Installing) { 96.0 } else { 0.0 }
+    }
+
+    /// Says that there is a new version, above `bottom`.
+    pub fn update_card(&mut self, d: &mut Draw, bottom: f32) {
+        let ht = self.update_height();
+        if ht == 0.0 {
+            return;
+        }
+        let a = r(12.0, bottom - ht, SIDE - 24.0, ht - 12.0);
+        d.round(a, 10.0, ink::PANEL);
+        let (line, b) = (r(a.x + 14.0, a.y + 10.0, a.w - 28.0, 20.0), r(a.x + 12.0, a.y + 40.0, a.w - 24.0, 32.0));
+        let busy = self.status.matched || self.status.recording;
+        let (title, wait) = match &self.update {
+            Update::Out(v) => (format!("FastClip {} is out", v.version), busy.then(|| if self.status.matched { "After your match" } else { "After the recording" }.to_string())),
+            Update::Coming(v, p) => {
+                let p = p.load(Relaxed);
+                d.round(r(b.x, b.y, b.w, b.h), 8.0, ink::RAISED);
+                d.round(r(b.x, b.y, (b.w * p as f32 / 100.0).max(16.0), b.h), 8.0, ink::HOVER);
+                (format!("Getting {}", v.version), Some(format!("{p}%")))
+            }
+            _ => ("Installing".into(), Some("FastClip will reopen".into())),
+        };
+        d.text(&title, line, font(13.5, 600), ink::TEXT);
+        match wait {
+            Some(t) => d.text(&t, b, font(13.0, 500).center(), ink::SOFT),
+            None => self.button(d, b, "Update", Do::Update, true),
+        }
+    }
+
     pub fn clips_menu(&mut self, d: &mut Draw, side: R) {
         self.brand(d, side);
         let mut y = 70.0;
@@ -89,13 +121,14 @@ impl Ui {
             self.menu_title(d, &mut y, "Games");
         }
         for (g, n) in games {
-            if y + 34.0 > side.bottom() - 164.0 {
+            if y + 34.0 > side.bottom() - 164.0 - self.update_height() {
                 break;
             }
             let show = Show::Game(g.clone());
             let on = self.show == show;
             self.menu_row(d, &mut y, &g, &n.to_string(), on, Do::List(show));
         }
+        self.update_card(d, side.bottom() - 148.0);
         let card = r(12.0, side.bottom() - 148.0, SIDE - 24.0, 84.0);
         d.round(card, 10.0, ink::PANEL);
         self.tape(d, card.pad(14.0, 12.0));

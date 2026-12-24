@@ -76,6 +76,8 @@ pub struct Config {
     pub in_memory: bool,
     /// How many whole-match recordings to keep; 0 doesn't make them.
     pub matches: u32,
+    /// Says when there is a new version.
+    pub updates: bool,
     pub folder: PathBuf,
     /// Automatic highlights, in the order of `GAMES`.
     pub rules: [Rule; GAMES.len()],
@@ -101,6 +103,7 @@ impl Config {
             games_only: false,
             in_memory: false,
             matches: 3,
+            updates: true,
             folder,
             rules: GAMES.map(Rule::new),
             games: Vec::new(),
@@ -130,6 +133,7 @@ impl Config {
                 "chime" => c.chime = yes,
                 "games_only" => c.games_only = yes,
                 "matches" => c.matches = num(c.matches, 0, crate::matches::ALL),
+                "updates" => c.updates = yes,
                 "in_memory" => c.in_memory = yes,
                 "folder" if !v.is_empty() => c.folder = v.into(),
                 _ => {
@@ -144,9 +148,9 @@ impl Config {
 
     pub fn text(&self) -> String {
         let mut s = format!(
-            "seconds={}\nquick_seconds={}\nhk_clip={}\nhk_quick={}\nhk_record={}\nheight={}\nfps={}\nquality={}\nwatermark={}\ndisplay={}\nmic={}\nchime={}\ngames_only={}\nin_memory={}\nmatches={}\nfolder={}\n",
+            "seconds={}\nquick_seconds={}\nhk_clip={}\nhk_quick={}\nhk_record={}\nheight={}\nfps={}\nquality={}\nwatermark={}\ndisplay={}\nmic={}\nchime={}\ngames_only={}\nin_memory={}\nmatches={}\nupdates={}\nfolder={}\n",
             self.seconds, self.quick_seconds, self.hk_clip, self.hk_quick, self.hk_record, self.height, self.fps,
-            QUALITIES[self.quality].key, self.watermark, self.display, self.mic, self.chime, self.games_only, self.in_memory, self.matches, self.folder.display()
+            QUALITIES[self.quality].key, self.watermark, self.display, self.mic, self.chime, self.games_only, self.in_memory, self.matches, self.updates, self.folder.display()
         );
         for (g, r) in GAMES.iter().zip(&self.rules) {
             s += &format!("{}={}\n", g.key(), r.text());

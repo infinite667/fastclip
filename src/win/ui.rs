@@ -7,10 +7,11 @@ use super::media::{self, Picture};
 use super::{feeds, games};
 use super::player::{Player, PLAYER_EVENT};
 use super::recorder::{self, State, Status};
-use super::util;
+use super::{update, util};
 use fastclip::config::{self, clock, Config};
 use fastclip::config::Choice;
 use fastclip::highlights::{Game, Rule, GAMES};
+use fastclip::release::Release;
 use fastclip::{matches, mp4, names};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -59,6 +60,20 @@ enum News {
     Film(PathBuf, usize, Picture),
     Keys(PathBuf, Vec<f64>),
     Job(std::result::Result<String, String>),
+    Release(std::result::Result<Option<Release>, String>),
+    Fetched(std::result::Result<PathBuf, String>),
+}
+
+/// Where a new version stands.
+enum Update {
+    Unknown,
+    Looking,
+    Newest,
+    Failed(String),
+    Out(Release),
+    /// On its way, with how far it is.
+    Coming(Release, Arc<AtomicU32>),
+    Installing,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -133,6 +148,9 @@ enum Do {
     Mic,
     Chime,
     GamesOnly,
+    TellUpdates,
+    Look,
+    Update,
     InMemory(bool),
     Matches(u32),
     Autostart,
@@ -190,6 +208,7 @@ struct Ui {
     note: Option<(String, bool)>,
     /// The game that couldn't be set up, which the note is about.
     failed: Option<Game>,
+    update: Update,
     /// Installed games, and programs running now, once looked up.
     found: Option<(Vec<String>, Vec<(String, String)>)>,
     listening: Option<Key>,
@@ -293,6 +312,7 @@ pub fn run() {
             job: None,
             note: None,
             failed: None,
+            update: Update::Unknown,
             found: None,
             listening: None,
             hits: Vec::new(),
@@ -305,7 +325,13 @@ pub fn run() {
             news,
         };
         UI.with(|u| *u.borrow_mut() = Some(ui));
-        with(|u| u.scan());
+        with(|u| {
+            u.scan();
+            if u.cfg.updates {
+                u.look();
+            }
+        });
+        std::thread::spawn(update::tidy);
         std::thread::spawn(tidy_shares);
         let s = |v: f32| (v * scale) as i32;
         let _ = SetWindowPos(hwnd, None, 0, 0, s(1240.0), s(800.0), SWP_NOMOVE | SWP_NOZORDER);
@@ -457,6 +483,23 @@ impl Ui {
     fn scan(&self) {
         let (post, dir) = (self.post(), self.cfg.folder.clone());
         std::thread::spawn(move || post.send(News::Library(read_library(&dir))));
+    }
+
+    fn look(&mut self) {
+        self.update = Update::Looking;
+        let post = self.post();
+        std::thread::spawn(move || post.send(News::Release(update::look())));
+    }
+
+    fn update(&mut self) {
+        let Update::Out(r) = &self.update else { return };
+        if self.status.matched || self.status.recording {
+            return;
+        }
+        let (r, p) = (r.clone(), Arc::new(AtomicU32::new(0)));
+        self.update = Update::Coming(r.clone(), p.clone());
+        let post = self.post();
+        std::thread::spawn(move || post.send(News::Fetched(update::download(&r, &p))));
     }
 
     fn save_cfg(&mut self) {
@@ -748,6 +791,10 @@ impl Ui {
             Do::Mic => set(self, &|c| c.mic = !c.mic),
             Do::Chime => set(self, &|c| c.chime = !c.chime),
             Do::GamesOnly => set(self, &|c| c.games_only = !c.games_only),
+            Do::TellUpdates => set(self, &|c| c.updates = !c.updates),
+            Do::Look if matches!(self.update, Update::Coming(..) | Update::Installing) => {}
+            Do::Look => self.look(),
+            Do::Update => self.update(),
             Do::Matches(v) => set(self, &|c| c.matches = v),
             Do::InMemory(v) => set(self, &|c| c.in_memory = v),
             Do::Autostart => {
@@ -977,6 +1024,22 @@ impl Ui {
                     });
                     self.scan();
                 }
+                News::Release(r) => {
+                    self.update = match r {
+                        Ok(Some(r)) => Update::Out(r),
+                        Ok(None) => Update::Newest,
+                        Err(e) => Update::Failed(e),
+                    }
+                }
+                News::Fetched(r) => match r.and_then(|p| update::install(&p)) {
+                    Ok(()) => self.update = Update::Installing,
+                    Err(e) => {
+                        self.update = Update::Failed(e);
+                        if self.view != View::Edit {
+                            self.act(Do::Page(Page::General)); // it says why there
+                        }
+                    }
+                },
             }
         }
         self.redraw();
@@ -987,6 +1050,9 @@ impl Ui {
             return;
         }
         if id == 1 {
+            if matches!(self.update, Update::Coming(..)) {
+                self.redraw();
+            }
             let st = Status::ask();
             if st != self.status {
                 if st.state != self.status.state || self.engine.is_empty() {

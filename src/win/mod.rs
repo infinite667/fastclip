@@ -7,6 +7,7 @@ mod player;
 mod recorder;
 mod selftest;
 mod ui;
+mod update;
 mod util;
 mod video;
 
