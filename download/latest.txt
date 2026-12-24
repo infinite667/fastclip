@@ -1,0 +1,4 @@
+version=0.5.0
+commit=2fae5d769b8142526fdc1ae37a7ee1c835f0938b
+sha256=9a8f5ec55b9113d38306a8ad0c31d6bdb1b2feb41ff38e8b6ad35de7d30a1ecb
+news=FastClip now tells you about new versions and updates itself.
