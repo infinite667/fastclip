@@ -1,0 +1,7 @@
+//! Portable core of FastClip: the replay buffer, the MP4 reader/writer and settings.
+pub mod config;
+pub mod h264;
+pub mod highlights;
+pub mod json;
+pub mod mp4;
+pub mod ring;
