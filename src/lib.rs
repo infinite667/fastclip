@@ -3,5 +3,6 @@ pub mod config;
 pub mod h264;
 pub mod highlights;
 pub mod json;
+pub mod matches;
 pub mod mp4;
 pub mod ring;

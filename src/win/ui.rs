@@ -10,7 +10,7 @@ use super::recorder::{self, State, Status};
 use super::util;
 use fastclip::config::{self, clock, Config};
 use fastclip::highlights::{Game, Rule, GAMES};
-use fastclip::mp4;
+use fastclip::{matches, mp4};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -99,6 +99,7 @@ enum Do {
     Chime,
     GamesOnly,
     InMemory(bool),
+    Matches(u32),
     Autostart,
     Folder,
     /// New highlight rule for a game.
@@ -514,6 +515,7 @@ impl Ui {
         let full = st.held + 1.5 >= want;
         let (text, c) = match st.state {
             _ if st.recording => (format!("Recording {}", clock(st.held as u32)), ink::RED),
+            State::Holding if st.matched => ("Recording the match".into(), ink::TEXT),
             State::Holding if full => (format!("Holding the last {}", clock(want as u32)), ink::TEXT),
             State::Holding => (format!("Filling, {} of {}", clock(st.held as u32), clock(want as u32)), ink::SOFT),
             State::Starting => ("Starting".into(), ink::SOFT),
@@ -843,6 +845,19 @@ impl Ui {
         let x = a.x + (a.w - w) / 2.0;
         let right = x + w;
         let mut y = a.y + 28.0 - self.scroll;
+        d.text("Whole matches", r(x, y, w, 30.0), font(20.0, 700), ink::TEXT);
+        let gb = self.cfg.mbps as f32 * 0.45;
+        let about = format!("Starts and ends with the game. Up to {gb:.0} GB an hour. {}", match self.cfg.matches {
+            0 | matches::ALL => "",
+            _ => "Older ones are deleted, unless you rename them.",
+        });
+        d.text(&about, r(x, y + 32.0, w, 20.0), font(13.5, 400), ink::SOFT);
+        y += 66.0;
+        d.round(r(x, y, w, 62.0), 10.0, ink::PANEL);
+        d.text("Matches to keep", r(x + 20.0, y + 14.0, 260.0, 34.0), font(14.0, 600), ink::TEXT);
+        let items: Vec<_> = [("Off", 0), ("3", 3), ("10", 10), ("All", matches::ALL)].map(|(l, n)| (l.to_string(), Do::Matches(n), self.cfg.matches == n)).into();
+        self.segments(d, r(right - 320.0, y + 14.0, 300.0, 34.0), &items);
+        y += 92.0;
         d.text("Clips that save themselves", r(x, y, w, 30.0), font(20.0, 700), ink::TEXT);
         y += 34.0;
         d.text("Plays close together become one clip, from before the first to after the last.", r(x, y, w, 20.0), font(13.5, 400), ink::SOFT);
@@ -1277,6 +1292,7 @@ impl Ui {
             Do::Mic => set(self, &|c| c.mic = !c.mic),
             Do::Chime => set(self, &|c| c.chime = !c.chime),
             Do::GamesOnly => set(self, &|c| c.games_only = !c.games_only),
+            Do::Matches(v) => set(self, &|c| c.matches = v),
             Do::InMemory(v) => set(self, &|c| c.in_memory = v),
             Do::Autostart => {
                 if util::set_start_with_windows(!self.autostart).is_ok() {

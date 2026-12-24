@@ -23,6 +23,8 @@ pub struct Config {
     pub chime: bool,
     pub games_only: bool,
     pub in_memory: bool,
+    /// How many whole-match recordings to keep; 0 doesn't make them.
+    pub matches: u32,
     pub folder: PathBuf,
     /// Automatic highlights, in the order of `GAMES`.
     pub rules: [Rule; GAMES.len()],
@@ -44,6 +46,7 @@ impl Config {
             chime: true,
             games_only: false,
             in_memory: false,
+            matches: 3,
             folder,
             rules: GAMES.map(Rule::new),
         }
@@ -69,6 +72,7 @@ impl Config {
                 "mic" => c.mic = yes,
                 "chime" => c.chime = yes,
                 "games_only" => c.games_only = yes,
+                "matches" => c.matches = num(c.matches, 0, crate::matches::ALL),
                 "in_memory" => c.in_memory = yes,
                 "folder" if !v.is_empty() => c.folder = v.into(),
                 _ => {
@@ -83,9 +87,9 @@ impl Config {
 
     pub fn text(&self) -> String {
         let mut s = format!(
-            "seconds={}\nquick_seconds={}\nhk_clip={}\nhk_quick={}\nhk_record={}\nheight={}\nfps={}\nmbps={}\ndisplay={}\nmic={}\nchime={}\ngames_only={}\nin_memory={}\nfolder={}\n",
+            "seconds={}\nquick_seconds={}\nhk_clip={}\nhk_quick={}\nhk_record={}\nheight={}\nfps={}\nmbps={}\ndisplay={}\nmic={}\nchime={}\ngames_only={}\nin_memory={}\nmatches={}\nfolder={}\n",
             self.seconds, self.quick_seconds, self.hk_clip, self.hk_quick, self.hk_record, self.height, self.fps,
-            self.mbps, self.display, self.mic, self.chime, self.games_only, self.in_memory, self.folder.display()
+            self.mbps, self.display, self.mic, self.chime, self.games_only, self.in_memory, self.matches, self.folder.display()
         );
         for (g, r) in GAMES.iter().zip(&self.rules) {
             s += &format!("{}={}\n", g.key(), r.text());

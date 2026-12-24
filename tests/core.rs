@@ -165,3 +165,48 @@ fn settings_and_hotkeys() {
     assert_eq!(config::name_hotkey(0, 0x41), None);
     assert_eq!(config::clock(3725), "1:02:05");
 }
+
+#[test]
+fn a_match_runs_alongside_clips_and_recordings() {
+    let d = tmp("match");
+    let mut r = Ring::new(d.clone(), 5 * SEC, false);
+    let go = |r: &mut Ring, a: i64, b: i64| (a * 10..b * 10).for_each(|i| r.push(VIDEO, i % 10 == 0, i * SEC / 10, &[7; 100]).unwrap());
+    go(&mut r, 0, 20);
+    r.match_begins();
+    go(&mut r, 20, 40);
+    r.pin();
+    go(&mut r, 40, 3000);
+    // A clip, and then a recording, in the middle of it.
+    let clip = r.snapshot(r.newest() - 5 * SEC, i64::MAX).unwrap();
+    assert!((50..=70).contains(&clip.video.len()));
+    let from = r.unpin().unwrap();
+    assert_eq!(r.snapshot(from, i64::MAX).unwrap().video.len(), 29_610);
+    assert!(r.held() <= 5 * SEC && r.in_match());
+    let from = r.match_ends().unwrap();
+    let whole = r.snapshot(from, i64::MAX).unwrap();
+    assert_eq!(whole.video.len(), 29_810);
+    go(&mut r, 3000, 3001);
+    assert!(r.size() < 11_000);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn only_surplus_matches_are_deleted() {
+    let d = tmp("surplus");
+    let put = |game: &str, name: &str| {
+        std::fs::create_dir_all(d.join(game)).unwrap();
+        std::fs::write(d.join(game).join(name), "x").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    };
+    put("Dota 2", "Dota 2 2026-12-24 10-00-00 Full match.mp4");
+    put("VALORANT", "VALORANT 2026-12-24 11-00-00 Full match (2).mp4");
+    put("VALORANT", "My best Full match.mp4");
+    put("VALORANT", "VALORANT 2026-12-24 11-00-00 Full match cut.mp4");
+    put("VALORANT", "VALORANT 2026-12-24 11-30-00 Ace.mp4");
+    put("VALORANT", "VALORANT 2026-12-24 12-00-00 Full match.mp4");
+    let old = |n| fastclip::matches::surplus(&d, n).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+    assert_eq!(old(1), ["VALORANT 2026-12-24 11-00-00 Full match (2).mp4", "Dota 2 2026-12-24 10-00-00 Full match.mp4"]);
+    assert_eq!(old(2), ["Dota 2 2026-12-24 10-00-00 Full match.mp4"]);
+    assert!(old(3).is_empty() && old(fastclip::matches::ALL).is_empty());
+    std::fs::remove_dir_all(d).unwrap();
+}

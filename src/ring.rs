@@ -113,6 +113,8 @@ pub struct Ring {
     segs: VecDeque<Segment>,
     keep: i64,
     pin: Option<i64>,
+    /// Start of the match being recorded.
+    game: Option<i64>,
     /// Footage a pending highlight still needs.
     hold: Option<i64>,
     dir: PathBuf,
@@ -129,12 +131,13 @@ pub struct Snapshot {
 
 impl Ring {
     pub fn new(dir: PathBuf, keep: i64, in_memory: bool) -> Ring {
-        Ring { segs: VecDeque::new(), keep, pin: None, hold: None, dir, in_memory, seq: 0, newest: 0 }
+        Ring { segs: VecDeque::new(), keep, pin: None, game: None, hold: None, dir, in_memory, seq: 0, newest: 0 }
     }
 
     pub fn clear(&mut self) {
         self.segs.clear();
         self.pin = None;
+        self.game = None;
         self.hold = None;
         self.newest = 0;
     }
@@ -149,7 +152,7 @@ impl Ring {
             let full = self.segs.back().is_none_or(|s| pts - s.start >= SEGMENT);
             if full {
                 // While a recording or highlight is growing, new segments always go to disk.
-                let store = if self.in_memory && self.pin.is_none() && self.hold.is_none() {
+                let store = if self.in_memory && self.pin.is_none() && self.game.is_none() && self.hold.is_none() {
                     Store::Mem(RwLock::new(Vec::new()))
                 } else {
                     self.seq += 1;
@@ -176,7 +179,7 @@ impl Ring {
 
     fn prune(&mut self) {
         let mut limit = self.newest - self.keep;
-        for t in [self.pin, self.hold].into_iter().flatten() {
+        for t in [self.pin, self.game, self.hold].into_iter().flatten() {
             limit = limit.min(t);
         }
         while self.segs.len() > 1 && self.segs[1].start <= limit {
@@ -200,6 +203,24 @@ impl Ring {
 
     pub fn unpin(&mut self) -> Option<i64> {
         self.pin.take()
+    }
+
+    /// The same for a whole match, which runs alongside clips and recordings.
+    pub fn match_begins(&mut self) {
+        self.game = Some(self.newest);
+    }
+
+    pub fn match_ends(&mut self) -> Option<i64> {
+        self.game.take()
+    }
+
+    pub fn in_match(&self) -> bool {
+        self.game.is_some()
+    }
+
+    /// Bytes held right now.
+    pub fn size(&self) -> u64 {
+        self.segs.iter().map(|s| s.size as u64).sum()
     }
 
     /// Keeps footage from `from` on, for a highlight that may still grow.

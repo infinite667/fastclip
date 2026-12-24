@@ -4,10 +4,10 @@ use super::{audio, feeds, games, video};
 use fastclip::config::{self, Config};
 use fastclip::h264::ParamSets;
 use fastclip::highlights::{Game, Highlight, Highlights, Seen};
-use fastclip::mp4;
+use fastclip::{matches, mp4};
 use fastclip::ring::{Ring, Snapshot, SEC};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::{Relaxed, SeqCst}};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 use windows::core::{w, PCWSTR, PWSTR};
@@ -53,6 +53,8 @@ pub enum State {
 pub struct Status {
     pub state: State,
     pub recording: bool,
+    /// A whole match is being recorded.
+    pub matched: bool,
     /// One bit per hotkey that another program already owns: clip, quick, record.
     pub taken: u8,
     /// Seconds held. While recording, how long the recording is.
@@ -61,13 +63,13 @@ pub struct Status {
 
 impl Status {
     fn pack(self) -> isize {
-        (self.state as isize) | (self.recording as isize) << 4 | (self.taken as isize) << 5 | ((self.held * 10.0) as isize) << 16
+        (self.state as isize) | (self.recording as isize) << 4 | (self.taken as isize) << 5 | (self.matched as isize) << 8 | ((self.held * 10.0) as isize) << 16
     }
 
     fn unpack(v: isize) -> Status {
         use State::*;
         let state = [Starting, Holding, Waiting, Paused, Failed].get(v as usize & 15).copied().unwrap_or(Gone);
-        Status { state, recording: v >> 4 & 1 == 1, taken: (v >> 5 & 7) as u8, held: (v >> 16) as f32 / 10.0 }
+        Status { state, recording: v >> 4 & 1 == 1, matched: v >> 8 & 1 == 1, taken: (v >> 5 & 7) as u8, held: (v >> 16) as f32 / 10.0 }
     }
 
     pub fn ask() -> Status {
@@ -75,7 +77,7 @@ impl Status {
         let ok = window().is_some_and(|w| unsafe {
             SendMessageTimeoutW(w, STATUS, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 300, Some(&mut out)).0 != 0
         });
-        if ok { Status::unpack(out as isize) } else { Status { state: Gone, recording: false, taken: 0, held: 0.0 } }
+        if ok { Status::unpack(out as isize) } else { Status { state: Gone, recording: false, matched: false, taken: 0, held: 0.0 } }
     }
 }
 use State::Gone;
@@ -94,7 +96,8 @@ pub fn tell(msg: u32, w: usize) {
 
 pub fn ask_to_quit() {
     for class in [util::UI_CLASS, util::RECORDER_CLASS] {
-        for _ in 0..50 {
+        // Saving a long match on the way out can take a while.
+        for _ in 0..600 {
             let Ok(hwnd) = (unsafe { FindWindowW(class, None) }) else { break };
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -122,6 +125,10 @@ pub struct Shared {
     want: AtomicBool,
     noted: Mutex<Vec<String>>,
     highlights: Mutex<Highlights>,
+    /// The game whose match is being recorded.
+    game: Mutex<String>,
+    /// Saves still being written.
+    saving: AtomicU32,
     hwnd: isize,
 }
 
@@ -255,13 +262,46 @@ impl Shared {
         }
     }
 
+    /// Saves the whole match, then drops the oldest ones.
+    fn finish_match(&self) {
+        let snap = {
+            let mut ring = self.ring();
+            let Some(from) = ring.match_ends() else { return };
+            // A launcher or a quick look at the menu isn't a match.
+            if ring.newest() - from < 120 * SEC {
+                return;
+            }
+            ring.snapshot(from, i64::MAX)
+        };
+        let game = self.game.lock().unwrap().clone();
+        self.write(snap, "Full match saved,", Some((&game, matches::LABEL)));
+        let cfg = self.config();
+        for old in matches::surplus(&cfg.folder, cfg.matches) {
+            log(&format!("removing an older match: {}", old.display()));
+            let _ = std::fs::remove_file(old);
+        }
+    }
+
+    fn finish_match_soon(self: &Arc<Self>) {
+        let s = self.clone();
+        self.saving.fetch_add(1, SeqCst);
+        std::thread::spawn(move || {
+            s.finish_match();
+            s.saving.fetch_sub(1, SeqCst);
+        });
+    }
+
     /// FastClip or Windows is closing: keeps what would otherwise be lost.
     fn finish(&self) {
         self.finish_recording();
+        self.finish_match();
         let last = self.highlights.lock().unwrap().take();
         if let Some(d) = last {
             let snap = self.ring().snapshot(d.from, d.to);
             self.write(snap, &format!("{},", d.label), Some((d.game.name(), &d.label)));
+        }
+        while self.saving.load(SeqCst) > 0 {
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
@@ -302,6 +342,7 @@ fn engine(shared: Arc<Shared>) {
         let _ = sound.join();
         // Don't lose a recording because the screen or its settings changed halfway.
         shared.finish_recording();
+        shared.finish_match();
         shared.ring().clear();
         if let Err(e) = r {
             shared.set_state(State::Failed);
@@ -317,6 +358,10 @@ struct App {
     hushed: bool,
     taken: u8,
     not_full: u32,
+    /// The game being played, whether its match is recorded or not.
+    playing: Option<u32>,
+    /// The disk was too full for this game's match.
+    no_room: bool,
     taskbar_created: u32,
 }
 
@@ -351,6 +396,8 @@ pub fn run() {
         }
         let ring = Ring::new(buffer_dir(), cfg.hold_seconds() as i64 * SEC, cfg.in_memory);
         let shared = Arc::new(Shared {
+            game: Mutex::new(String::new()),
+            saving: AtomicU32::new(0),
             cfg: Mutex::new(cfg),
             ring: Mutex::new(ring),
             info: Mutex::new(None),
@@ -362,7 +409,7 @@ pub fn run() {
             highlights: Mutex::default(),
             hwnd: hwnd.0 as isize,
         });
-        let app = App { shared: shared.clone(), paused: false, hushed: false, taken: 0, not_full: 0, taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")) };
+        let app = App { shared: shared.clone(), paused: false, hushed: false, taken: 0, not_full: 0, playing: None, no_room: false, taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")) };
         APP.with(|a| *a.borrow_mut() = Some(app));
         with(|a| {
             a.hotkeys(hwnd);
@@ -454,12 +501,12 @@ impl App {
     /// In games-only mode, runs the engine just while something fills the screen.
     fn watch_foreground(&mut self) {
         let games_only = self.shared.config().games_only;
-        let full = !games_only || foreground_is_full_screen() || foreground_is_game();
+        let full = !games_only || foreground_is_full_screen() || foreground_game().is_some();
         self.not_full = if full { 0 } else { self.not_full + 1 };
         let on = self.shared.want.load(Relaxed);
         // One lock at a time: the feeds take these two in the other order.
         let growing = self.shared.highlights.lock().unwrap().needs().is_some();
-        let busy = growing || self.shared.ring().pinned().is_some();
+        let busy = growing || self.shared.ring().pinned().is_some() || self.shared.ring().in_match();
         // A short Alt-Tab shouldn't throw the replay away.
         let want = !self.paused && (full || busy || (on && self.not_full < 30));
         if want != on {
@@ -470,9 +517,56 @@ impl App {
         }
     }
 
+    /// Records a match from when its game comes to the front until the game closes.
+    fn watch_match(&mut self) {
+        let s = &self.shared;
+        let cfg = s.config();
+        if self.playing.is_some_and(|pid| !is_running(pid)) {
+            self.playing = None;
+            self.no_room = false;
+            s.finish_match_soon();
+        }
+        if cfg.matches == 0 || self.paused {
+            if s.ring().in_match() {
+                s.finish_match_soon();
+            }
+            return;
+        }
+        const SPARE: u64 = 10 << 30;
+        if s.ring().in_match() {
+            // Saving needs as much room again.
+            let size = s.ring().size();
+            if free_space(&cfg.folder) < size + SPARE / 2 || free_space(&buffer_dir()) < SPARE / 2 {
+                self.no_room = true;
+                s.toast("Disk almost full", "Saving the match so far.");
+                s.finish_match_soon();
+            }
+            return;
+        }
+        if self.no_room || s.state() != State::Holding || s.ring().held() == 0 {
+            return;
+        }
+        // The game stays the same after a restart of the engine, so this also picks up a match again.
+        let Some(name) = foreground_game() else { return };
+        if self.playing.is_none() {
+            self.playing = Some(foreground_pid());
+        }
+        if self.playing != Some(foreground_pid()) {
+            return;
+        }
+        if free_space(&cfg.folder).min(free_space(&buffer_dir())) < SPARE {
+            self.no_room = true;
+            s.toast("Match not recorded", "It needs at least 10 GB of free disk space.");
+            return;
+        }
+        log(&format!("recording a match of {name}"));
+        *s.game.lock().unwrap() = name;
+        s.ring().match_begins();
+    }
+
     fn status(&self) -> Status {
         let ring = self.shared.ring();
-        let pin = ring.pinned();
+        let (pin, matched) = (ring.pinned(), ring.in_match());
         let held = pin.map_or(ring.held(), |p| ring.newest() - p) as f32 / SEC as f32;
         drop(ring);
         let state = if self.paused {
@@ -482,7 +576,7 @@ impl App {
         } else {
             self.shared.state()
         };
-        Status { state, recording: pin.is_some(), taken: self.taken, held }
+        Status { state, recording: pin.is_some(), matched, taken: self.taken, held }
     }
 }
 
@@ -511,6 +605,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             }),
             WM_TIMER => with(|a| {
                 a.shared.check_highlights();
+                a.watch_match();
                 a.watch_foreground();
             }),
             // Captures don't reliably survive sleep, so begin afresh.
@@ -660,43 +755,61 @@ fn foreground_exe() -> String {
     }
 }
 
-fn foreground_is_game() -> bool {
+/// The game in front, if it is one.
+fn foreground_game() -> Option<String> {
     // Reading the lists takes a moment, so only when another program comes to the front.
-    static LAST: Mutex<(String, bool)> = Mutex::new((String::new(), false));
+    static LAST: Mutex<(String, Option<String>)> = Mutex::new((String::new(), None));
     let exe = foreground_exe();
     let mut last = LAST.lock().unwrap();
     if last.0 != exe {
-        let game = games::find(&games::installed(), &exe).is_some();
-        *last = (exe, game);
+        let name = games::name(&exe).map(|n| clean(&n));
+        *last = (exe, name);
     }
-    last.1
+    last.1.clone()
+}
+
+fn foreground_pid() -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    pid
+}
+
+fn is_running(pid: u32) -> bool {
+    unsafe {
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let mut code = 0;
+        let ok = GetExitCodeProcess(p, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
+        let _ = CloseHandle(p);
+        ok
+    }
+}
+
+fn free_space(dir: &std::path::Path) -> u64 {
+    let mut n = u64::MAX;
+    let dir = dir.ancestors().find(|d| d.is_dir()).unwrap_or(dir);
+    unsafe {
+        let _ = windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(&h(&dir.to_string_lossy()), Some(&mut n), None, None);
+    }
+    n
 }
 
 /// A folder-safe name for whatever is in front, such as "Counter-Strike 2".
 fn foreground_app() -> String {
-    let path = foreground_exe();
+    if let Some(name) = foreground_game() {
+        return name;
+    }
     let mut t = [0u16; 128];
     let n = unsafe { GetWindowTextW(GetForegroundWindow(), &mut t) } as usize;
-    let known = games::installed();
-    match games::find(&known, &path) {
-        Some(g) => clean(&g.name),
-        None => program_name(&path, &String::from_utf16_lossy(&t[..n])),
-    }
+    program_name(&foreground_exe(), &String::from_utf16_lossy(&t[..n]))
 }
 
 pub fn program_name(path: &str, title: &str) -> String {
     let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    // Games whose files don't say their proper name.
-    let known = [
-        ("cs2", Game::Cs2.name()),
-        ("League of Legends", Game::League.name()),
-        ("LeagueClientUx", Game::League.name()),
-        ("dota2", Game::Dota.name()),
-        ("RocketLeague", Game::RocketLeague.name()),
-        ("VALORANT-Win64-Shipping", "VALORANT"),
-    ];
-    if let Some((_, name)) = known.iter().find(|(exe, _)| exe.eq_ignore_ascii_case(&stem)) {
-        return name.to_string();
+    if let Some(name) = games::known(path) {
+        return name.into();
+    }
+    if stem.eq_ignore_ascii_case("LeagueClientUx") {
+        return Game::League.name().into();
     }
     if stem.is_empty() || stem.eq_ignore_ascii_case("explorer") || stem.eq_ignore_ascii_case("fastclip") {
         return "Desktop".into();

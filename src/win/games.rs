@@ -79,6 +79,25 @@ fn windows_games() -> Vec<String> {
     v
 }
 
+/// Games whose files don't say their proper name.
+const KNOWN: [(&str, &str); 5] = [
+    ("cs2", "Counter-Strike 2"),
+    ("League of Legends", "League of Legends"),
+    ("dota2", "Dota 2"),
+    ("RocketLeague", "Rocket League"),
+    ("VALORANT-Win64-Shipping", "VALORANT"),
+];
+
+pub fn known(exe: &str) -> Option<&'static str> {
+    let stem = Path::new(exe).file_stem()?.to_string_lossy().into_owned();
+    KNOWN.iter().find(|(e, _)| e.eq_ignore_ascii_case(&stem)).map(|(_, name)| *name)
+}
+
+/// The name of the game a running program belongs to, if it is one.
+pub fn name(exe: &str) -> Option<String> {
+    known(exe).map(String::from).or_else(|| find(&installed(), exe).map(|g| g.name.clone()))
+}
+
 pub fn installed() -> Vec<Installed> {
     let mut v = steam_games();
     v.extend(epic_games().into_iter().map(|(name, dir)| Installed { name, path: plain(&dir) }));
@@ -93,7 +112,7 @@ pub fn installed() -> Vec<Installed> {
 }
 
 /// The game that a running program belongs to.
-pub fn find<'a>(all: &'a [Installed], exe: &str) -> Option<&'a Installed> {
+fn find<'a>(all: &'a [Installed], exe: &str) -> Option<&'a Installed> {
     let exe = plain(Path::new(exe));
     all.iter().find(|g| exe.strip_prefix(&g.path).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\')))
 }
