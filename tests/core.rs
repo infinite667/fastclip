@@ -256,6 +256,25 @@ fn games_keep_their_own_settings() {
 }
 
 #[test]
+fn a_failed_save_keeps_the_old_settings() {
+    let d = tmp("settings");
+    let path = d.join("new folder").join("settings.txt");
+    let mut c = config::Config::new("/clips".into());
+    c.seconds = 45;
+    c.save(&path).unwrap();
+    assert_eq!(config::Config::load(&path, "/clips".into()), c);
+    c.seconds = 90;
+    c.save(&path).unwrap();
+    assert_eq!(config::Config::load(&path, "/clips".into()).seconds, 90);
+    assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "nothing is left behind");
+    // A folder in the way stands in for a disk that can't be written to.
+    std::fs::create_dir(path.with_extension("part")).unwrap();
+    assert!(config::Config::new("/clips".into()).save(&path).is_err());
+    assert_eq!(config::Config::load(&path, "/clips".into()).seconds, 90);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
 fn busy_scenes_stay_below_the_ceiling() {
     let mut r = fastclip::rate::Rate::new(25, 16_000_000);
     let (mut qp, mut t) = (25u32, 0);
