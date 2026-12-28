@@ -237,6 +237,8 @@ fn names_read_back() {
     assert_eq!(title("League of Legends 2026-12-24 15-21-08 (2)"), "Clip (2)");
     assert_eq!(title("My best game, ever"), "My best game, ever");
     assert_eq!(title("League of Legends"), "League of Legends");
+    assert_eq!(title("League of Legends win with Ahri"), "League of Legends win with Ahri");
+    assert_eq!(fastclip::names::read("Dota 2nd place finish", "Dota 2").title(), "Dota 2nd place finish");
     assert_eq!(title("árvíztűrő tükörfúrógép"), "árvíztűrő tükörfúrógép");
 }
 
