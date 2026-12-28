@@ -6,6 +6,7 @@
 use super::feeds::epic_games;
 use super::util;
 use fastclip::config::Config;
+use fastclip::programs::helper;
 use std::path::{Path, PathBuf};
 use windows::core::{w, HSTRING, PWSTR};
 use windows::Win32::System::Registry::*;
@@ -93,13 +94,6 @@ const KNOWN: [(&str, &str); 5] = [
 pub fn known(exe: &str) -> Option<&'static str> {
     let stem = Path::new(exe).file_stem()?.to_string_lossy().into_owned();
     KNOWN.iter().find(|(e, _)| e.eq_ignore_ascii_case(&stem)).map(|(_, name)| *name)
-}
-
-/// Programs that come with games without being one: launchers, helpers and tools.
-fn helper(exe: &str) -> bool {
-    let stem = Path::new(exe).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
-    ["launcher", "crash", "setup", "install", "updater", "redist", "easyanticheat", "battleye", "helper", "webview"].iter().any(|p| stem.contains(p))
-        || ["leagueclient", "leagueclientux", "leagueclientuxrender", "riotclientservices", "riotclientux", "riot client", "steam", "steamwebhelper", "wallpaper32", "wallpaper64", "ui32", "obs64"].contains(&stem.as_str())
 }
 
 /// Things that stores sell next to games.
