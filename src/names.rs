@@ -53,3 +53,10 @@ pub fn of(path: &Path) -> Named {
     let game = path.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()).unwrap_or("");
     read(path.file_stem().and_then(|n| n.to_str()).unwrap_or(""), game)
 }
+
+/// Whether renaming `from` to `to` would run into another file. Windows ignores capitals, so
+/// "ace.mp4" is there already when it is about to become "Ace.mp4", but that is the same file.
+pub fn taken(from: &Path, to: &Path) -> bool {
+    let same = || Some(from.canonicalize().ok()? == to.canonicalize().ok()?);
+    to.exists() && same() != Some(true)
+}
