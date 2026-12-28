@@ -28,6 +28,39 @@ A free, lightweight clip recorder for Windows 10 and 11, written in Rust. It hol
 
 These are the games' own local interfaces. FastClip doesn't read game memory or change game code. Highlights are on for Counter-Strike 2 and League of Legends, and one switch away for the others. For any other game, use the hotkey.
 
+## Getting started
+
+1. Download the setup above and run it. It installs for your Windows account only, so it never asks for an administrator.
+2. FastClip sits in the tray, next to the clock, and starts holding the last 30 seconds.
+3. Play. Press **Alt+F8** after a good moment, or let a game with automatic highlights do it for you.
+4. Click the tray icon to see your clips.
+
+| In a game or anywhere | |
+| --- | --- |
+| Alt+F8 | Save the last 30 seconds |
+| Alt+F7 | Save the last 15 seconds |
+| Alt+F6 | Start or stop a recording |
+
+You can change these keys and lengths in the settings.
+
+| In the editor | |
+| --- | --- |
+| Space | Play or pause |
+| Left, Right | Move by a second, or by a tenth with Shift |
+| I, O | Start or end the part here |
+| S | Split here |
+| Ctrl+C | Copy the clip, to paste in a chat |
+| F2 | Rename |
+| Delete | Remove the part, or the clip if it has only one |
+
+## Your clips stay yours
+
+- Clips are ordinary MP4 files in `Videos\FastClip`, in a folder for each game. You can move, copy or play them without FastClip.
+- There is no account, and nothing is uploaded. FastClip only goes online to look for a new version on GitHub, and you can switch that off.
+- Uninstalling removes FastClip and its settings, but never your clips.
+
+## Good to know
+
 This is an early version: highlights have been tested in one real League practice session, and with simulated data for the other games. The installer isn't signed, so Windows may warn about an unknown publisher.
 
 ## Building
@@ -43,6 +76,8 @@ cargo test    # the parts that don't need Windows
 FastClip reads `download/latest.txt` on the main branch to learn of a new version. The version number is in `Cargo.toml`, `assets/installer.nsi`, `assets/fastclip.rc`, `assets/fastclip.manifest` and this file.
 
 `tools/check.ps1` and `tools/check-media.ps1` try a build on a real Windows PC.
+
+If the `gh` tool is installed and signed in, `release.sh` also puts the installer on the [releases page](https://github.com/infinite667/fastclip/releases), with the same line as its notes.
 
 ---
 
