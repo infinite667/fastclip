@@ -25,9 +25,10 @@ fn is_stamp(s: &str) -> bool {
 
 /// Reads a file's name, without its ending. A name that someone typed is kept as it is.
 pub fn read(stem: &str, game: &str) -> Named {
-    let t = stem.strip_prefix(game).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(stem);
+    let t = stem.strip_prefix(game).map_or(stem, str::trim);
+    // Without a time it isn't a name of ours, even if it begins with the game's.
     let (Some(stamp), Some(rest)) = (t.get(..19).filter(|s| is_stamp(s)), t.get(19..)) else {
-        return Named { what: t.into(), ..Named::default() };
+        return Named { what: stem.into(), ..Named::default() };
     };
     let mut parts = rest.trim().rsplitn(3, ", ");
     let mut next = || parts.next().unwrap_or("").to_string();
