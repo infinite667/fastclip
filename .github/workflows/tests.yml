@@ -1,0 +1,37 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Tests and Windows build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ffmpeg, mingw-w64 and nsis
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg gcc-mingw-w64-x86-64 nsis
+          rustup target add x86_64-pc-windows-gnu
+      - run: cargo test --locked
+      - run: ./build.sh
+
+  windows:
+    name: Tests on Windows
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # The two tests left out make their video with ffmpeg, and run on Linux.
+      - run: cargo test --locked -- --skip saves_and_trims_real_media --skip broken_files_are_errors_not_crashes

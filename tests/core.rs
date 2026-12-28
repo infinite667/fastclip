@@ -129,6 +129,7 @@ fn pin_keeps_a_long_recording() {
     let mut b = Vec::new();
     s.video[300].0.read_into(s.video[300].1.off, 100, &mut b).unwrap();
     assert_eq!(b, [7; 100]);
+    drop((r, s)); // Windows keeps a folder whose files are open
     std::fs::remove_dir_all(d).unwrap();
 }
 
@@ -200,6 +201,7 @@ fn a_match_runs_alongside_clips_and_recordings() {
     assert_eq!(whole.video.len(), 29_810);
     go(&mut r, 3000, 3001);
     assert!(r.size() < 11_000);
+    drop((r, clip, whole)); // Windows keeps a folder whose files are open
     std::fs::remove_dir_all(d).unwrap();
 }
 
