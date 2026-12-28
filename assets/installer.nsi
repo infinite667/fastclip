@@ -3,7 +3,7 @@ Target amd64-unicode
 !include MUI2.nsh
 !include FileFunc.nsh
 !ifndef VERSION
-  !define VERSION 0.5.0
+  !error "Run build.sh, which reads the version from Cargo.toml."
 !endif
 Name "FastClip"
 OutFile "..\dist\FastClip Setup.exe"

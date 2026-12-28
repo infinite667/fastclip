@@ -5,5 +5,6 @@ cd "$(dirname "$0")"
 cargo build --release --target x86_64-pc-windows-gnu
 mkdir -p dist
 cp target/x86_64-pc-windows-gnu/release/fastclip.exe dist/
-makensis -V2 assets/installer.nsi
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+makensis -V2 "-DVERSION=$version" assets/installer.nsi
 ls -l dist
