@@ -657,7 +657,7 @@ impl Ui {
             return;
         }
         let to = e.clip.path.with_file_name(format!("{t}.mp4"));
-        if to.exists() {
+        if names::taken(&e.clip.path, &to) {
             self.note = Some(("There's already a clip with that name.".into(), true));
             return;
         }
