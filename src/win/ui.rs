@@ -203,6 +203,10 @@ struct Ui {
     content: f32,
     /// The area that scrolls.
     port: R,
+    /// The same for the list of games in the menu on the left.
+    menu_scroll: f32,
+    menu_content: f32,
+    menu_port: R,
     edit: Option<Edit>,
     job: Option<Arc<AtomicU32>>,
     note: Option<(String, bool)>,
@@ -308,6 +312,9 @@ pub fn run() {
             scroll: 0.0,
             content: 0.0,
             port: R::default(),
+            menu_scroll: 0.0,
+            menu_content: 0.0,
+            menu_port: R::default(),
             edit: None,
             job: None,
             note: None,
@@ -576,6 +583,7 @@ impl Ui {
         self.failed = None;
         self.found = None;
         self.scroll = 0.0;
+        self.menu_scroll = 0.0;
         self.place_screen();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), 2);
@@ -1188,7 +1196,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             }
             WM_MOUSELEAVE => with(|u| u.mouse_move(-1.0, -1.0)),
             WM_MOUSEWHEEL => with(|u| {
-                u.scroll -= (w.0 >> 16) as i16 as f32 / 120.0 * 84.0;
+                let by = (w.0 >> 16) as i16 as f32 / 120.0 * 84.0;
+                // Over a list of games that doesn't fit, the wheel moves that instead of the page.
+                let (x, y) = u.mouse;
+                if u.view != View::Edit && u.menu_port.has(x, y) && u.menu_content > u.menu_port.h {
+                    u.menu_scroll -= by;
+                } else {
+                    u.scroll -= by;
+                }
                 u.redraw();
             }),
             WM_KEYDOWN | WM_SYSKEYDOWN => {

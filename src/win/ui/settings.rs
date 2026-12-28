@@ -51,16 +51,15 @@ impl Ui {
         }
         more.sort_by_key(|n| n.to_lowercase());
         games.extend(more.into_iter().map(|n| (n, "")));
-        for (name, end) in games {
-            if y + 34.0 > side.bottom() - 116.0 - self.update_height() {
-                break;
-            }
-            let p = Page::Game(name.clone());
-            let on = self.page == p;
-            self.menu_row(d, &mut y, &name, end, on, Do::Page(p));
-        }
-        let on = self.page == Page::Add;
-        self.menu_row(d, &mut y, "+  Add a game", "", on, Do::Page(Page::Add));
+        let mut rows: Vec<_> = games
+            .into_iter()
+            .map(|(name, end)| {
+                let p = Page::Game(name.clone());
+                (name, end.to_string(), self.page == p, Do::Page(p))
+            })
+            .collect();
+        rows.push(("+  Add a game".into(), String::new(), self.page == Page::Add, Do::Page(Page::Add)));
+        self.menu_list(d, y, side.bottom() - 60.0 - self.update_height(), rows);
         self.update_card(d, side.bottom() - 64.0);
         let mut y = side.bottom() - 52.0;
         let on = self.page == Page::General;
