@@ -1,5 +1,6 @@
 //! Settings, kept in a small text file.
 use crate::highlights::{Game, Rule, GAMES};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const MIN_SECONDS: u32 = 5;
@@ -169,7 +170,19 @@ impl Config {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
         }
-        std::fs::write(path, self.text())
+        // Through a second file, so that a crash or a power cut halfway leaves the old settings whole.
+        let part = path.with_extension("part");
+        let done = (|| {
+            let mut f = std::fs::File::create(&part)?;
+            f.write_all(self.text().as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&part, path)
+        })();
+        if done.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        done
     }
 
     pub fn rule(&self, g: Game) -> &Rule {
