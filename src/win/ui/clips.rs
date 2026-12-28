@@ -69,6 +69,33 @@ impl Ui {
         *y += 36.0;
     }
 
+    /// Rows of games from `y` down to `bottom`, which scroll when there are more than fit.
+    pub fn menu_list(&mut self, d: &mut Draw, y: f32, bottom: f32, rows: Vec<(String, String, bool, Do)>) {
+        let a = r(0.0, y, SIDE, (bottom - y).max(0.0));
+        self.menu_port = a;
+        self.menu_content = rows.len() as f32 * 36.0;
+        self.menu_scroll = self.menu_scroll.clamp(0.0, (self.menu_content - a.h).max(0.0));
+        d.clip_begin(a);
+        let mut at = y - self.menu_scroll;
+        for (label, end, on, act) in rows {
+            if at + 34.0 <= a.y || at >= a.bottom() {
+                at += 36.0;
+                continue;
+            }
+            self.menu_row(d, &mut at, &label, &end, on, act);
+            // A row that is partly out of sight can only be clicked where it shows.
+            if let Some((hit, _)) = self.hits.last_mut() {
+                let top = hit.y.max(a.y);
+                *hit = r(hit.x, top, hit.w, hit.bottom().min(a.bottom()) - top);
+            }
+        }
+        if self.menu_content > a.h {
+            let k = a.h / self.menu_content;
+            d.round(r(SIDE - 8.0, a.y + self.menu_scroll * k, 4.0, (a.h * k).max(24.0)), 2.0, ink::HOVER);
+        }
+        d.clip_end();
+    }
+
     /// How much room the card about a new version takes.
     pub fn update_height(&self) -> f32 {
         if matches!(self.update, Update::Out(_) | Update::Coming(..) | Update::Installing) { 96.0 } else { 0.0 }
@@ -120,14 +147,14 @@ impl Ui {
         if !games.is_empty() {
             self.menu_title(d, &mut y, "Games");
         }
-        for (g, n) in games {
-            if y + 34.0 > side.bottom() - 164.0 - self.update_height() {
-                break;
-            }
-            let show = Show::Game(g.clone());
-            let on = self.show == show;
-            self.menu_row(d, &mut y, &g, &n.to_string(), on, Do::List(show));
-        }
+        let rows = games
+            .into_iter()
+            .map(|(g, n)| {
+                let show = Show::Game(g.clone());
+                (g, n.to_string(), self.show == show, Do::List(show))
+            })
+            .collect();
+        self.menu_list(d, y, side.bottom() - 156.0 - self.update_height(), rows);
         self.update_card(d, side.bottom() - 148.0);
         let card = r(12.0, side.bottom() - 148.0, SIDE - 24.0, 84.0);
         d.round(card, 10.0, ink::PANEL);
