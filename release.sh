@@ -13,3 +13,9 @@ printf 'version=%s\ncommit=%s\nsha256=%s\nnews=%s\n' "$v" "$(git rev-parse HEAD)
 git add download/latest.txt
 git commit -qm "Announce $v" ${TRAILERS:+-m "$TRAILERS"}
 git push origin HEAD:main
+
+# The same file on the releases page, for people who look there. An update doesn't depend on it.
+if command -v gh >/dev/null; then
+  gh release create "v$v" "download/FastClip-Setup.exe" --target "$(git rev-parse HEAD)" --title "FastClip $v" --notes "$1" ||
+    echo "The update is out, but the releases page couldn't be made. Try that again by hand."
+fi
