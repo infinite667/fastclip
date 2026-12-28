@@ -1,6 +1,6 @@
 # FastClip
 
-**[Download FastClip 0.5.0 for Windows](https://github.com/infinite667/fastclip/raw/main/download/FastClip-Setup.exe)**
+**[Download FastClip for Windows](https://github.com/infinite667/fastclip/raw/main/download/FastClip-Setup.exe)**
 
 A free, lightweight clip recorder for Windows 10 and 11, written in Rust. It holds the last moments of your screen and sound, and keeps them when you press a key or when something happens in your game.
 
@@ -40,7 +40,7 @@ cargo test    # the parts that don't need Windows
 ./release.sh "What's new, in one line"    # commits the installer and tells every FastClip about it
 ```
 
-FastClip reads `download/latest.txt` on the main branch to learn of a new version. The version number is in `Cargo.toml`, `assets/installer.nsi`, `assets/fastclip.rc`, `assets/fastclip.manifest` and this file.
+FastClip reads `download/latest.txt` on the main branch to learn of a new version. The version number is in `Cargo.toml` and nowhere else.
 
 `tools/check.ps1` and `tools/check-media.ps1` try a build on a real Windows PC.
 
